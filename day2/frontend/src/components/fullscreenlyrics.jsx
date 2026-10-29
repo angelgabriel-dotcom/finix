@@ -1,8 +1,6 @@
 import { useEffect, useState, useRef } from "react"
-import { motion, AnimatePresence } from "framer-motion"
-import * as ColorThiefModule from "colorthief"
-
-const ColorThief = ColorThiefModule.default || ColorThiefModule
+import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
+import { getColorSync } from "colorthief"
 
 export default function FullScreenLyrics({
   isOpen,
@@ -13,9 +11,9 @@ export default function FullScreenLyrics({
   syncedLyrics,
   activeLine
 }) {
-  const [accentColor, setAccentColor] = useState("29, 185, 84")
+  const [canvasColor, setCanvasColor] = useState("197, 243, 106")
+  const reduceMotion = useReducedMotion()
   const [userScrolling, setUserScrolling] = useState(false)
-  const imgRef = useRef(null)
   const activeLineRef = useRef(null)
   const scrollContainerRef = useRef(null)
   const scrollTimeoutRef = useRef(null)
@@ -36,25 +34,34 @@ export default function FullScreenLyrics({
     if (!currentArtist?.image) return
 
     const img = new Image()
+    let disposed = false
     img.crossOrigin = "Anonymous"
     img.src = currentArtist.image
 
     img.onload = () => {
+      if (disposed) return
       try {
-        const colorThief = new ColorThief()
-        const [r, g, b] = colorThief.getColor(img)
-        setAccentColor(`${r}, ${g}, ${b}`)
-      } catch (e) {
-        setAccentColor("29, 185, 84")
+        const color = getColorSync(img)
+        if (!color) return
+        const [r, g, b] = color.array()
+        setCanvasColor(`${r}, ${g}, ${b}`)
+      } catch {
+        setCanvasColor("197, 243, 106")
       }
+    }
+    img.onerror = () => { if (!disposed) setCanvasColor("197, 243, 106") }
+    return () => {
+      disposed = true
+      img.onload = null
+      img.onerror = null
     }
   }, [currentArtist?.image])
 
   useEffect(() => {
     if (!userScrolling && activeLineRef.current) {
-      activeLineRef.current.scrollIntoView({ behavior: "smooth", block: "center" })
+      activeLineRef.current.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" })
     }
-  }, [activeLine, userScrolling])
+  }, [activeLine, userScrolling, reduceMotion])
 
   return (
     <AnimatePresence>
@@ -63,13 +70,13 @@ export default function FullScreenLyrics({
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
-          transition={{ duration: 0.4 }}
+          transition={{ duration: reduceMotion ? 0 : 0.3 }}
           style={{
             position: "fixed",
             inset: 0,
             zIndex: 500,
             overflow: "hidden",
-            background: "#0a0a0a"
+            background: "var(--finix-bg, #0d0f0e)"
           }}
         >
           <div
@@ -87,7 +94,7 @@ export default function FullScreenLyrics({
             style={{
               position: "absolute",
               inset: 0,
-              background: `radial-gradient(circle at 50% 30%, rgba(${accentColor}, 0.25), rgba(10,10,10,0.9) 70%)`
+              background: `radial-gradient(circle at 50% 30%, rgba(${canvasColor}, 0.2), rgba(13,15,14,0.94) 70%)`
             }}
           />
 
@@ -120,22 +127,22 @@ export default function FullScreenLyrics({
               flexDirection: "column",
               alignItems: "center",
               height: "100%",
-              padding: "60px 20px 40px"
+              padding: "64px 24px 40px"
             }}
           >
             <motion.img
               src={currentArtist?.image}
               alt={currentArtist?.name}
-              initial={{ scale: 0.8, opacity: 0 }}
+              initial={{ scale: reduceMotion ? 1 : 0.8, opacity: 0 }}
               animate={{ scale: 1, opacity: 1 }}
-              transition={{ duration: 0.5 }}
+              transition={{ duration: reduceMotion ? 0 : 0.4 }}
               style={{
-                width: "110px",
-                height: "110px",
-                borderRadius: "12px",
+                width: "112px",
+                height: "112px",
+                borderRadius: "16px",
                 objectFit: "cover",
-                boxShadow: `0 10px 40px rgba(${accentColor}, 0.4)`,
-                marginBottom: "12px"
+                boxShadow: `0 10px 40px rgba(${canvasColor}, 0.4)`,
+                marginBottom: "16px"
               }}
             />
             <h2 style={{ color: "#fff", fontSize: "18px", fontWeight: "600", marginBottom: "2px" }}>
@@ -169,15 +176,15 @@ export default function FullScreenLyrics({
                       animate={{
                         opacity: isActive ? 1 : Math.max(0.25, 1 - distance * 0.2),
                         scale: isActive ? 1.08 : 1,
-                        color: isActive ? `rgb(${accentColor})` : "#b3b3b3"
+                        color: isActive ? "#c5f36a" : "#a4ab9f"
                       }}
-                      transition={{ duration: 0.35, ease: "easeOut" }}
+                      transition={{ duration: reduceMotion ? 0 : 0.25, ease: "easeOut" }}
                       style={{
                         fontSize: isActive ? "26px" : "19px",
                         fontWeight: isActive ? "700" : "500",
                         lineHeight: "1.6",
                         marginBottom: "18px",
-                        textShadow: isActive ? `0 0 24px rgba(${accentColor}, 0.6)` : "none",
+                        textShadow: isActive && !reduceMotion ? "0 0 24px rgba(197,243,106,.4)" : "none",
                         transition: "font-size 0.3s ease"
                       }}
                     >

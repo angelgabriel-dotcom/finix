@@ -6,8 +6,8 @@ export default function VerifyAnimation({ text = "Account created!" }) {
         @keyframes draw { to { stroke-dashoffset: 0; } }
       `}</style>
       <svg width="90" height="90" viewBox="0 0 52 52" style={{ animation: "pop 0.5s ease-out" }}>
-        <circle cx="26" cy="26" r="24" fill="none" stroke="#1db954" strokeWidth="3" />
-        <path d="M14 27 l8 8 l16 -16" fill="none" stroke="#1db954" strokeWidth="4"
+        <circle cx="26" cy="26" r="24" fill="none" stroke="var(--finix-accent, #c5f36a)" strokeWidth="3" />
+        <path d="M14 27 l8 8 l16 -16" fill="none" stroke="var(--finix-accent, #c5f36a)" strokeWidth="4"
           strokeLinecap="round" strokeLinejoin="round"
           style={{ strokeDasharray: 40, strokeDashoffset: 40, animation: "draw 0.5s 0.4s forwards" }} />
       </svg>

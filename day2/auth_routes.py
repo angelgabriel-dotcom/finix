@@ -11,7 +11,7 @@ import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter
+from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
 from send_verifications import send_verification
@@ -114,47 +114,60 @@ def migrate_legacy_users() -> None:
 def register(body: Credentials):
     email = body.email.strip().lower()
     if not EMAIL_RE.match(email):
-        return {"status": "error", "message": "Enter a valid email"}
+        raise HTTPException(status_code=400, detail="Enter a valid email")
     if len(body.password) < MIN_PASSWORD_LENGTH:
-        return {"status": "error", "message": f"Password must be at least {MIN_PASSWORD_LENGTH} characters"}
-    if email in _load_users():
-        return {"status": "error", "message": "Email already registered"}
+        raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
+    with _lock:
+        if email in _load_users():
+            raise HTTPException(status_code=409, detail="Email already registered")
 
     password_hash = hash_password(body.password)
     try:
         code = send_verification(email)
-    except Exception as exc:  # SMTP blocked (e.g. school network) or not configured
-        log.warning("Email unavailable (%s). Registering without verification.", exc)
-        _add_user(email, password_hash)
-        return {"status": "registered", "message": "Account created"}
+    except Exception as exc:
+        log.exception("Could not send verification email")
+        raise HTTPException(
+            status_code=503,
+            detail="Could not send a verification email. Check the mail server configuration and try again.",
+        ) from exc
 
-    _pending[email] = {
-        "code": code,
-        "hash": password_hash,
-        "expires": time.time() + CODE_TTL_SECONDS,
-        "attempts": 0,
-    }
+    with _lock:
+        # A concurrent registration may have completed while SMTP was sending.
+        if email in _load_users():
+            raise HTTPException(status_code=409, detail="Email already registered")
+        _pending[email] = {
+            "code": code,
+            "hash": password_hash,
+            "expires": time.time() + CODE_TTL_SECONDS,
+            "attempts": 0,
+        }
     return {"status": "verification_sent", "message": f"Code sent to {email}"}
 
 
 @router.post("/verify")
 def verify(body: VerifyBody):
     email = body.email.strip().lower()
-    entry = _pending.get(email)
-    if not entry or time.time() > entry["expires"]:
+    with _lock:
+        entry = _pending.get(email)
+        if not entry or time.time() > entry["expires"]:
+            _pending.pop(email, None)
+            raise HTTPException(status_code=400, detail="Code expired. Register again")
+
+        entry["attempts"] += 1
+        if entry["attempts"] > MAX_CODE_ATTEMPTS:
+            _pending.pop(email, None)
+            raise HTTPException(status_code=429, detail="Too many attempts. Register again")
+
+        if not hmac.compare_digest(body.code.strip(), entry["code"]):
+            raise HTTPException(status_code=400, detail="Wrong code. Try again")
+
+        users = _load_users()
+        if email in users:
+            _pending.pop(email, None)
+            raise HTTPException(status_code=409, detail="Email already registered")
+        users[email] = entry["hash"]
+        _save_users(users)
         _pending.pop(email, None)
-        return {"status": "error", "message": "Code expired. Register again"}
-
-    entry["attempts"] += 1
-    if entry["attempts"] > MAX_CODE_ATTEMPTS:
-        _pending.pop(email, None)
-        return {"status": "error", "message": "Too many attempts. Register again"}
-
-    if not hmac.compare_digest(body.code.strip(), entry["code"]):
-        return {"status": "error", "message": "Wrong code. Try again"}
-
-    _add_user(email, entry["hash"])
-    _pending.pop(email, None)
     return {"status": "registered", "message": "Account created"}
 
 
@@ -170,6 +183,6 @@ def login(body: Credentials):
             algorithm=JWT_ALGORITHM,
         )
         return {"status": "ok", "message": "Login successful", "token": token}
-    return {"status": "error", "message": "Invalid email or password"}
+    raise HTTPException(status_code=401, detail="Invalid email or password")
 
 migrate_legacy_users()

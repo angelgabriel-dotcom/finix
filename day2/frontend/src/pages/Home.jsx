@@ -1,209 +1,379 @@
-import { useState, useEffect } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { useMusic } from "../music_context"
+import "./Home.css"
 
+const HISTORY_KEY = "finix_recently_played"
+const TRACKS_PER_PAGE = 8
 
+function PlayIcon() {
+  return <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.6c0-.5.55-.8.98-.52l6.08 4.1a1 1 0 0 1 0 1.64l-6.08 4.1A.63.63 0 0 1 5 12.4V3.6Z" fill="currentColor" /></svg>
+}
+
+function durationLabel(seconds) {
+  const value = Number(seconds)
+  return Number.isFinite(value) && value > 0
+    ? `${Math.floor(value / 60)}:${String(Math.floor(value % 60)).padStart(2, "0")}`
+    : ""
+}
+
+function mergeArtists(primary = [], fallback = []) {
+  const merged = []
+  const seen = new Set()
+  for (const artist of [...primary, ...fallback]) {
+    const key = artist.name?.trim().toLocaleLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    merged.push(artist)
+  }
+  return merged
+}
+
+function readHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]")
+    return Array.isArray(saved) ? saved : []
+  } catch {
+    return []
+  }
+}
+
+function TrackCard({ track, index, onPlay }) {
+  return (
+    <article className="home-track-card">
+      <button className="home-track-cover" onClick={() => onPlay(track)} aria-label={`Play ${track.title}`}>
+        <img src={track.image || track.artist?.image} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = "none" }} />
+        <span className="home-track-rank">{String(index + 1).padStart(2, "0")}</span>
+        {durationLabel(track.duration) && <span className="home-track-duration">{durationLabel(track.duration)}</span>}
+        <span className="home-track-play"><PlayIcon /></span>
+      </button>
+      <button className="home-track-title" onClick={() => onPlay(track)} title={track.title}>{track.title}</button>
+      <span className="home-track-artist">{track.artist?.name || "Unknown artist"}</span>
+    </article>
+  )
+}
+
+function ArtistCard({ artist, onOpen }) {
+  return (
+    <button className="home-artist-card" onClick={() => onOpen(artist)}>
+      <span className="home-artist-art">
+        <img src={artist.image} alt={artist.name} loading="lazy" onError={event => { event.currentTarget.style.display = "none" }} />
+        <span className="home-artist-play"><PlayIcon /></span>
+      </span>
+      <strong title={artist.name}>{artist.name}</strong>
+      <span>Artist</span>
+    </button>
+  )
+}
 
 export default function Home() {
-  const [searchArtist, setSearchArtist] = useState(null)
+  const [tracks, setTracks] = useState([])
   const [artists, setArtists] = useState([])
+  const [history, setHistory] = useState(readHistory)
   const [search, setSearch] = useState("")
+  const [searchResults, setSearchResults] = useState({ tracks: [], artists: [] })
+  const [searchBusy, setSearchBusy] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchSubmitted, setSearchSubmitted] = useState(false)
+  const [activeSuggestion, setActiveSuggestion] = useState(-1)
+  const [loading, setLoading] = useState(true)
+  const [loadError, setLoadError] = useState(false)
+  const [page, setPage] = useState(1)
+  const searchBoxRef = useRef(null)
   const navigate = useNavigate()
-  const [suggestions, setSuggestions] = useState([])
-  const [showSuggestions, setShowSuggestions] = useState(false)
   const { email, logout } = useAuth()
   const { setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
 
-  
+  useEffect(() => {
+    let active = true
+    fetch("http://localhost:8000/discover-tracks")
+      .then(response => {
+        if (!response.ok) throw new Error("Could not load music")
+        return response.json()
+      })
+      .then(data => {
+        if (!active) return
+        const chart = Array.isArray(data) ? data.filter(track => track.title && track.artist?.name) : []
+        const byName = new Map()
+        chart.forEach(track => {
+          if (!byName.has(track.artist.name)) {
+            byName.set(track.artist.name, {
+              id: track.artist.id || track.artist.name,
+              deezerId: track.artist.id || "",
+              name: track.artist.name,
+              image: track.artist.image || track.image,
+            })
+          }
+        })
+        setTracks(chart)
+        setArtists([...byName.values()])
+        setLoadError(chart.length === 0)
+        setLoading(false)
+      })
+      .catch(() => {
+        if (!active) return
+        setLoadError(true)
+        setLoading(false)
+      })
+    return () => { active = false }
+  }, [])
 
-const handleLogout = () => {
-  setAudioUrl("")
-  setCurrentArtist(null)
-  setCurrentSongTitle("")
-  logout()
-  navigate("/")
-}
+  useEffect(() => {
+    const query = search.trim()
+    if (query.length < 2) {
+      return undefined
+    }
 
-useEffect(() => {
-  fetch("http://localhost:8000/artists")
-    .then(res => res.json())
-    .then(data => setArtists(data))
-}, [])
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      setSearchBusy(true)
+      const localResults = fetch(`http://localhost:8000/music-search?query=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(response => {
+          if (!response.ok) throw new Error("Search failed")
+          return response.json()
+        })
+        .then(data => {
+          setSearchResults(current => ({
+            ...current,
+            tracks: Array.isArray(data.tracks) ? data.tracks : [],
+            artists: mergeArtists(current.artists, Array.isArray(data.artists) ? data.artists : []),
+          }))
+        })
+        .catch(error => {
+          if (error.name !== "AbortError") {
+            setSearchResults(current => ({ ...current, tracks: [] }))
+          }
+        })
+      const artistResults = fetch(`http://localhost:8000/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(response => response.ok ? response.json() : [])
+        .then(data => {
+          const artists = Array.isArray(data) ? data : []
+          setSearchResults(current => ({ ...current, artists: mergeArtists(artists, current.artists) }))
+        })
+        .catch(error => {
+          if (error.name !== "AbortError") setSearchResults(current => ({ ...current, artists: [] }))
+        })
+      Promise.allSettled([localResults, artistResults]).then(() => {
+        if (!controller.signal.aborted) setSearchBusy(false)
+      })
+    }, 100)
 
-useEffect(() => {
-  if (!search.trim()) {
-    setSuggestions([])
-    return
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [search])
+
+  useEffect(() => {
+    const handleOutsideClick = event => {
+      if (!searchBoxRef.current?.contains(event.target)) setSearchOpen(false)
+    }
+    document.addEventListener("mousedown", handleOutsideClick)
+    return () => document.removeEventListener("mousedown", handleOutsideClick)
+  }, [])
+
+  const suggestionItems = useMemo(() => [
+    ...searchResults.tracks.slice(0, 5).map(track => ({ kind: "track", item: track })),
+    ...searchResults.artists.slice(0, 5).map(artist => ({ kind: "artist", item: artist })),
+  ], [searchResults])
+
+  const remember = item => {
+    const key = `${item.kind}:${item.id || item.title || item.name}`
+    const next = [item, ...history.filter(saved => `${saved.kind}:${saved.id || saved.title || saved.name}` !== key)].slice(0, 10)
+    setHistory(next)
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)) } catch { /* Recent history is optional. */ }
   }
 
-  const timeoutId = setTimeout(() => {
-    fetch(`http://localhost:8000/artist-search-live?name=${encodeURIComponent(search)}`)
-      .then(res => res.json())
-      .then(data => setSuggestions(data))
-      .catch(() => setSuggestions([]))
-  }, 250)
+  const openArtist = artist => {
+    const value = { ...artist, deezerId: artist.deezerId || artist.id || "", creationDate: artist.creationDate || "", members: artist.members || [], bio: artist.bio || "" }
+    remember({ kind: "artist", id: value.id || value.name, name: value.name, image: value.image, artist: value })
+    setSearchOpen(false)
+    navigate("/player", { state: { artist: value } })
+  }
 
-  return () => clearTimeout(timeoutId)
-}, [search])
+  const playTrack = track => {
+    const artist = {
+      ...track.artist,
+      creationDate: "",
+      members: [],
+      bio: "",
+      image: track.artist?.image || track.image,
+    }
+    remember({ kind: "track", id: track.id || `${artist.name}:${track.title}`, title: track.title, name: track.title, image: track.image, artist })
+    setSearchOpen(false)
+    navigate("/player", { state: { artist, song: { id: track.id, title: track.title, duration: track.duration } } })
+  }
 
-  const handleArtistSearch = async (e) => {
-  if (e.key === "Enter" && search.trim()) {
-    
-    const found = artists.find(a => a.name.toLowerCase() === search.toLowerCase())
-    if (found) {
-      navigate("/player", { state: { artist: found } })
-    } else {
-    
-      const res = await fetch(`http://localhost:8000/artist-search?name=${search}`)
-      const data = await res.json()
-      if (data.name) {
-        navigate("/player", { state: { artist: { name: data.name, image: data.image, creationDate: "", members: [], bio: data.bio } } })
+  const handleSuggestion = result => result.kind === "track" ? playTrack(result.item) : openArtist(result.item)
+
+  const handleSearchKeyDown = event => {
+    if (event.key === "Escape") {
+      setSearchOpen(false)
+      return
+    }
+    if (event.key === "ArrowDown" && suggestionItems.length) {
+      event.preventDefault()
+      setSearchOpen(true)
+      setActiveSuggestion(index => (index + 1) % suggestionItems.length)
+    }
+    if (event.key === "ArrowUp" && suggestionItems.length) {
+      event.preventDefault()
+      setSearchOpen(true)
+      setActiveSuggestion(index => index <= 0 ? suggestionItems.length - 1 : index - 1)
+    }
+    if (event.key === "Enter" && search.trim()) {
+      event.preventDefault()
+      if (searchOpen && activeSuggestion >= 0 && suggestionItems[activeSuggestion]) {
+        handleSuggestion(suggestionItems[activeSuggestion])
+      } else {
+        setSearchSubmitted(true)
+        setSearchOpen(false)
       }
     }
   }
-}
-  const filtered = artists.filter(a =>
-    a.name.toLowerCase().includes(search.toLowerCase())
-  )
+
+  const handleLogout = () => {
+    setAudioUrl("")
+    setCurrentArtist(null)
+    setCurrentSongTitle("")
+    logout()
+    navigate("/")
+  }
+
+  const pageCount = Math.max(1, Math.ceil(tracks.length / TRACKS_PER_PAGE))
+  const pageTracks = tracks.slice((page - 1) * TRACKS_PER_PAGE, page * TRACKS_PER_PAGE)
+  const featuredArtist = artists[0]
+  const featuredTrack = tracks[0]
 
   return (
-    <div className="layout">
-      {/* Sidebar */}
-     <div className="sidebar">
-  <div>
-    <h2>🎵 SoundWave</h2>
-  </div>
-  <div>
-    <h2>Your Library</h2>
-    <p>Create your first playlist</p>
-    <p style={{ marginTop: "16px" }}>Browse artists and find music you love</p>
-  </div>
+    <main className="home-dashboard">
+      <aside className="home-sidebar">
+        <button className="home-brand" onClick={() => { setSearchSubmitted(false); window.scrollTo({ top: 0, behavior: "smooth" }) }}>
+          <span className="home-brand-wave"><i /><i /><i /><i /></span> Finix
+        </button>
 
-  <div style={{ marginTop: "auto", paddingTop: "16px", borderTop: "1px solid #282828" }}>
-    <p style={{ color: "#b3b3b3", fontSize: "13px", marginBottom: "8px" }}>{email}</p>
-    <button
-      onClick={handleLogout}
-      style={{
-        background: "transparent",
-        border: "1px solid #535353",
-        color: "#fff",
-        borderRadius: "20px",
-        padding: "8px 16px",
-        cursor: "pointer",
-        fontSize: "13px",
-        width: "auto"
-      }}
-    >
-      Log out
-    </button>
-  </div>
-</div>
+        <nav className="home-nav" aria-label="Main navigation">
+          <span className="home-nav-label">YOUR SPACE</span>
+          <button className="home-nav-link active" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}><span>⌂</span> Home</button>
+          <button className="home-nav-link" onClick={() => navigate("/")}><span>⌕</span> Discover</button>
+          <button className="home-nav-link" onClick={() => document.getElementById("home-trending")?.scrollIntoView({ behavior: "smooth" })}><span>↗</span> Charts</button>
+          <button className="home-nav-link" onClick={() => document.getElementById("home-artists")?.scrollIntoView({ behavior: "smooth" })}><span>♬</span> Artists</button>
+          <button className="home-nav-link" onClick={() => document.getElementById("home-recent")?.scrollIntoView({ behavior: "smooth" })}><span>◷</span> Recently played</button>
+        </nav>
 
-      {/* Main */}
-      <div className="main">
-        {/* Topbar */}
-       <div className="topbar" style={{ position: "relative" }}>
-  <input
-    className="search-bar"
-    placeholder="search for your favourite artist and songs!"
-    value={search}
-    onChange={e => {
-      setSearch(e.target.value)
-      setShowSuggestions(true)
-    }}
-    onKeyDown={handleArtistSearch}
-    onBlur={() => setTimeout(() => setShowSuggestions(false), 150)}
-  />
+        <section className="home-sidebar-library">
+          <div className="library-heading"><span>YOUR LIBRARY</span><button onClick={() => document.getElementById("home-recent")?.scrollIntoView({ behavior: "smooth" })} aria-label="View your library">＋</button></div>
+          {history.length ? history.slice(0, 4).map(item => <button key={`${item.kind}-${item.id}`} className="library-item" onClick={() => item.kind === "track" ? playTrack(item) : openArtist(item.artist || item)}>
+            <img src={item.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
+            <span><strong>{item.name}</strong><small>{item.kind === "track" ? "Song" : "Artist"}</small></span>
+          </button>) : <p className="library-empty">Your recent music will show up here.</p>}
+        </section>
 
-  {showSuggestions && suggestions.length > 0 && (
-    <div style={{
-      position: "absolute",
-      top: "48px",
-      left: 0,
-      width: "300px",
-      background: "#282828",
-      borderRadius: "8px",
-      boxShadow: "0 8px 24px rgba(0,0,0,0.5)",
-      zIndex: 200,
-      overflow: "hidden"
-    }}>
-      {suggestions.map((s, i) => (
-      <div key={i}
-      onMouseDown={(e) => {
-      e.preventDefault()
-      setShowSuggestions(false)
-      setSearch(s.name)
-      navigate("/player", { state: { artist: { ...s, creationDate: "", members: [], bio: "" } } })
-       }}
-          style={{
-           display: "flex",
-            alignItems: "center",
-            gap: "12px",
-           padding: "10px 12px",
-          cursor: "pointer"
-      }}
-          onMouseEnter={e => e.currentTarget.style.background = "#3a3a3a"}
-          onMouseLeave={e => e.currentTarget.style.background = "transparent"}
-         >
-         <img src={s.image} alt={s.name} style={{ width: "36px", height: "36px", borderRadius: "50%", objectFit: "cover" }} />
-         <span style={{ color: "#fff", fontSize: "14px" }}>{s.name}</span>
-  </div>
-))}
-     </div>
-      )}
-    </div>
-
-        {/* Artists Section */}
-        <div className="section">
-          <h2>Popular Artists</h2>
-          <div className="cards-row">
-            {filtered.map(artist => (
-              <div key={artist.id} className="artist-card"
-                onClick={() => navigate("/player", { state: { artist } })}
-                style={{ position: "relative" }}
-                onMouseEnter={e => e.currentTarget.querySelector('.play-btn').style.opacity = 1}
-                onMouseLeave={e => e.currentTarget.querySelector('.play-btn').style.opacity = 0}
-              >
-                <img src={artist.image} alt={artist.name} />
-                <div className="play-btn" style={{
-                  position: "absolute",
-                  bottom: "70px",
-                  right: "16px",
-                  width: "48px",
-                  height: "48px",
-                  background: "#1db954",
-                  borderRadius: "50%",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "center",
-                  opacity: 0,
-                  transition: "opacity 0.2s",
-                  fontSize: "20px"
-                }}>▶</div>
-                <h3>{artist.name}</h3>
-                <p>Artist</p>
-              </div>
-            ))}
-          </div>
+        <div className="home-account">
+          <span className="account-avatar">{email.slice(0, 1).toUpperCase()}</span>
+          <span className="account-email" title={email}>{email}</span>
+          <button className="logout-button" onClick={handleLogout}>Log out</button>
         </div>
+      </aside>
 
-        {/* Albums Section */}
-        <div className="section">
-          <h2>Featured Albums</h2>
-          <div className="cards-row">
-            {filtered.map(artist => (
-              <div key={artist.id} className="song-card"
-                onClick={() => navigate("/player", { state: { artist } })}>
-                <img src={artist.image} alt={artist.name} />
-                <h3>{artist.name}</h3>
-                <p>Since {artist.creationDate}</p>
-              </div>
-            ))}
+      <section className="home-main">
+        <header className="home-topbar">
+          <a className="home-mobile-brand" href="/">Finix</a>
+          <div className="home-search-wrap" ref={searchBoxRef}>
+            <label className={`home-search ${searchOpen ? "focused" : ""}`}>
+              <span className="search-glass" aria-hidden="true">⌕</span>
+              <input
+                value={search}
+                onChange={event => { setSearch(event.target.value); setSearchResults({ tracks: [], artists: [] }); setSearchBusy(event.target.value.trim().length >= 2); setSearchSubmitted(false); setSearchOpen(true); setActiveSuggestion(-1) }}
+                onFocus={() => setSearchOpen(true)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="What do you want to listen to?"
+                aria-label="Search songs and artists"
+                aria-expanded={searchOpen && search.trim().length >= 2}
+                aria-controls="home-search-results"
+                role="combobox"
+                aria-autocomplete="list"
+              />
+              {search && <button className="search-clear" onClick={() => { setSearch(""); setSearchOpen(false); setSearchSubmitted(false); setPage(1) }} aria-label="Clear search">×</button>}
+            </label>
+
+            {searchOpen && search.trim().length >= 2 && <div className="search-dropdown" id="home-search-results" role="listbox">
+              {searchBusy && suggestionItems.length === 0 && <div className="search-dropdown-status">Searching songs and artists…</div>}
+              {suggestionItems.length > 0 && <>
+                {searchResults.tracks.length > 0 && <div className="search-group-label">SONGS</div>}
+                {searchResults.tracks.slice(0, 5).map((track, index) => <button key={`track-${track.id}`} className={`search-result ${activeSuggestion === index ? "active" : ""}`} role="option" aria-selected={activeSuggestion === index} onMouseEnter={() => setActiveSuggestion(index)} onMouseDown={event => { event.preventDefault(); playTrack(track) }}>
+                  <img src={track.image || track.artist?.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
+                  <span className="result-copy"><strong>{track.title}</strong><small>Song · {track.artist?.name}</small></span><PlayIcon />
+                </button>)}
+                {searchResults.artists.length > 0 && <div className="search-group-label">ARTISTS</div>}
+                {searchResults.artists.slice(0, 5).map((artist, index) => {
+                  const resultIndex = Math.min(searchResults.tracks.length, 5) + index
+                  return <button key={`artist-${artist.id}`} className={`search-result ${activeSuggestion === resultIndex ? "active" : ""}`} role="option" aria-selected={activeSuggestion === resultIndex} onMouseEnter={() => setActiveSuggestion(resultIndex)} onMouseDown={event => { event.preventDefault(); openArtist(artist) }}>
+                    <img className="result-artist-image" src={artist.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
+                    <span className="result-copy"><strong>{artist.name}</strong><small>Artist</small></span>
+                  </button>
+                })}
+                <button className="show-search-results" onMouseDown={event => { event.preventDefault(); setSearchSubmitted(true); setSearchOpen(false) }}>Show all results for “{search.trim()}” <span>→</span></button>
+              </>}
+              {!searchBusy && !suggestionItems.length && <div className="search-dropdown-status">No matches found. Press Enter to search again.</div>}
+            </div>}
           </div>
-        </div>
+          <div className="topbar-user"><span>{email}</span><button onClick={handleLogout} aria-label="Log out">↗</button></div>
+        </header>
 
-      </div>
-    </div>
+        <div className="home-content">
+          {searchSubmitted ? (
+            <section className="submitted-search">
+              <div className="home-section-heading search-page-heading"><div><span className="home-eyebrow">FINIX SEARCH</span><h1>Results for “{search.trim()}”</h1></div><button className="clear-search-page" onClick={() => { setSearch(""); setSearchSubmitted(false) }}>Clear search</button></div>
+              {searchResults.tracks.length > 0 && <div className="search-results-section"><div className="home-section-heading"><h2>Songs</h2></div><div className="home-track-grid search-track-grid">{searchResults.tracks.map((track, index) => <TrackCard key={`search-${track.id}`} track={track} index={index} onPlay={playTrack} />)}</div></div>}
+              {searchResults.artists.length > 0 && <div className="search-results-section"><div className="home-section-heading"><h2>Artists</h2></div><div className="home-artist-grid">{searchResults.artists.map(artist => <ArtistCard key={`search-artist-${artist.id}`} artist={artist} onOpen={openArtist} />)}</div></div>}
+              {!searchBusy && !searchResults.tracks.length && !searchResults.artists.length && <p className="home-empty-state">{search.trim().length < 2 ? "Type at least two letters to search." : "No songs or artists matched your search."}</p>}
+              {searchBusy && <p className="home-empty-state">Searching songs and artists…</p>}
+            </section>
+          ) : (
+            <>
+              <section className="home-welcome-row"><div><span className="home-eyebrow">YOUR SOUNDTRACK, RIGHT NOW</span><h1>Good {new Date().getHours() < 12 ? "morning" : new Date().getHours() < 18 ? "afternoon" : "evening"}{email ? `, ${email.split("@")[0]}` : ""}</h1><p>Here’s something good to listen to today.</p></div><span className="welcome-date">FINIX · YOUR MUSIC SPACE</span></section>
+
+              <section className="home-featured" style={featuredArtist ? { "--featured-image": `url("${featuredArtist.image}")` } : undefined}>
+                <div className="featured-copy"><span className="feature-label"><i /> FINIX SPOTLIGHT</span><h2>{featuredArtist?.name || (loading ? "Finding your next favorite" : "Music for your mood")}</h2><p>{featuredTrack ? `Start with ${featuredTrack.title} and keep the good energy going.` : "Fresh tracks and artists, picked for your next listening session."}</p>
+                  <div className="feature-actions"><button className="feature-play" onClick={() => featuredTrack ? playTrack(featuredTrack) : document.getElementById("home-trending")?.scrollIntoView({ behavior: "smooth" })}><PlayIcon /> Play now</button><button className="feature-browse" onClick={() => document.getElementById("home-artists")?.scrollIntoView({ behavior: "smooth" })}>Explore artists</button></div>
+                </div>
+                {featuredArtist && <span className="featured-artist-tag">FEATURED ARTIST <strong>{featuredArtist.name}</strong></span>}
+                <div className="feature-wave" aria-hidden="true"><i /><i /><i /><i /><i /><i /><i /></div>
+              </section>
+
+              <section className="home-section quick-picks-section" aria-labelledby="quick-picks-title">
+                <div className="home-section-heading"><div><span className="home-eyebrow">A GOOD PLACE TO START</span><h2 id="quick-picks-title">Quick picks</h2></div></div>
+                <div className="quick-pick-grid">
+                  {tracks.slice(0, 6).map(track => <button className="quick-pick" key={`quick-${track.id}`} onClick={() => playTrack(track)}><img src={track.image || track.artist?.image} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = "none" }} /><span><strong>{track.title}</strong><small>{track.artist?.name}</small></span><i><PlayIcon /></i></button>)}
+                  {!loading && !tracks.length && <p className="home-empty-state">{loadError ? "Music is temporarily unavailable. Try again soon." : "No quick picks yet."}</p>}
+                </div>
+              </section>
+
+              {history.length > 0 && <section id="home-recent" className="home-section"><div className="home-section-heading"><div><span className="home-eyebrow">PICK UP WHERE YOU LEFT OFF</span><h2>Recently played</h2></div><button className="clear-history-button" onClick={() => { setHistory([]); try { localStorage.removeItem(HISTORY_KEY) } catch { /* Recent history is optional. */ } }}>CLEAR HISTORY</button></div><div className="home-track-grid recent-grid">
+                {history.slice(0, 4).map((item, index) => item.kind === "track"
+                  ? <TrackCard key={`recent-${item.id}`} track={{ ...item, artist: item.artist }} index={index} onPlay={playTrack} />
+                  : <ArtistCard key={`recent-${item.id}`} artist={item.artist || item} onOpen={openArtist} />)}
+              </div></section>}
+
+              <section id="home-trending" className="home-section"><div className="home-section-heading"><div><span className="home-eyebrow">THE MOST PLAYED RIGHT NOW</span><h2>Trending songs</h2></div><span className="section-side-note">UPDATED FROM THE CHART</span></div>
+                {loading && <p className="home-empty-state">Loading today’s music…</p>}
+                {!loading && tracks.length > 0 && <><div className="home-track-grid">{pageTracks.map((track, index) => <TrackCard key={`chart-${track.id}`} track={track} index={(page - 1) * TRACKS_PER_PAGE + index} onPlay={playTrack} />)}</div>
+                  {pageCount > 1 && <nav className="home-pagination" aria-label="Trending song pages"><button onClick={() => { setPage(value => Math.max(1, value - 1)); document.getElementById("home-trending")?.scrollIntoView({ behavior: "smooth" }) }} disabled={page === 1}>← Previous</button><span>Page <strong>{page}</strong> of {pageCount}</span><button onClick={() => { setPage(value => Math.min(pageCount, value + 1)); document.getElementById("home-trending")?.scrollIntoView({ behavior: "smooth" }) }} disabled={page === pageCount}>Next →</button></nav>}
+                </>}
+                {!loading && !tracks.length && <p className="home-empty-state">{loadError ? "Couldn’t load music right now. Please refresh to try again." : "No songs are available yet."}</p>}
+              </section>
+
+              <section id="home-artists" className="home-section"><div className="home-section-heading"><div><span className="home-eyebrow">FIND SOMEONE NEW</span><h2>Popular artists</h2></div><span className="section-side-note">{artists.length} ARTISTS</span></div>
+                <div className="home-artist-grid">{artists.slice(0, 12).map(artist => <ArtistCard key={artist.id || artist.name} artist={artist} onOpen={openArtist} />)}</div>
+              </section>
+
+              <footer className="home-footer"><span>Finix · Made for listening</span><button onClick={() => navigate("/")}>Back to discover</button></footer>
+            </>
+          )}
+        </div>
+      </section>
+    </main>
   )
 }

@@ -1,0 +1,44 @@
+# HLS audio delivery
+
+The player can use pre-packaged, authorized audio assets as HLS VOD. The existing YouTube-derived source stays on its progressive byte-range path; it is never copied into the HLS package or uploaded to R2.
+
+## Package an authorized master
+
+Install FFmpeg on the ingest machine. Then package a local audio file with a license or ownership reference:
+
+```sh
+python3 media_ingest.py DEEZER_TRACK_ID /srv/licensed-audio/track.m4a \
+  --rights-reference "catalog-license-2026-042"
+```
+
+The tool writes versioned AAC/fMP4 HLS files under `media/hls/<track-id>/<version>/`, validates the generated manifest and segments, and atomically updates `current.json` only after packaging succeeds. Four-second segments are the initial setting; tune this with measured startup and rebuffering data.
+
+For Cloudflare R2 uploads, set these environment variables on the ingest machine:
+
+```text
+FINIX_R2_BUCKET=finix-audio
+FINIX_R2_ENDPOINT_URL=https://<account-id>.r2.cloudflarestorage.com
+AWS_ACCESS_KEY_ID=<R2 access key>
+AWS_SECRET_ACCESS_KEY=<R2 secret>
+```
+
+Install the optional `boto3` dependency before using R2. The bucket needs a custom domain and a CORS policy allowing `GET` and `HEAD` from the Finix web origins. Direct CDN URLs are public unless access controls or signed URLs are added; only package assets intended for public playback. Configure the media domain in the API:
+
+```text
+FINIX_HLS_PUBLIC_BASE_URL=https://media.example.com
+```
+
+The package version is part of every URL, so manifests, init segments, and media segments can be cached immutably. Do not place audio in this pipeline unless Finix has the rights and provider permission to store and deliver it.
+
+## Playback and prefetch
+
+The player asks `/resolve-track` with a catalog track ID. If a packaged asset exists, the API returns its HLS manifest; otherwise the existing progressive source is returned. Hls.js plays the manifest in browsers using Media Source Extensions, with native HLS as the fallback.
+
+After starting a track from an artist list, the client resolves only the next displayed track. For an HLS result it fetches the manifest, init segment, and first media segment into the browser cache. It does not download the rest of the song. The cache is capped at three source records per artist page. A future playlist queue should replace the displayed-list heuristic when queue controls are added.
+
+## Operations
+
+- Keep `FINIX_HLS_DIR` on persistent storage shared by the API process and the ingest process when serving locally.
+- If using R2, upload completes before the package pointer is updated. The API still needs the pointer metadata and the public media domain must serve the same track/version path.
+- Track `click_to_first_audio`, `manifest_ms`, `first_segment_ms`, and rebuffer ratio at p50/p95. Compare 3, 4, and 6 second segments on real mobile networks before changing the default.
+- HLS does not remove source lookup latency for tracks without a packaged asset. It only makes delivery fast after a manifest is available.

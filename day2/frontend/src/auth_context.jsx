@@ -1,3 +1,4 @@
+/* eslint-disable react-refresh/only-export-components */
 import { createContext, useContext, useState } from "react"
 
 const AuthContext = createContext(null)
@@ -24,14 +25,14 @@ export function AuthProvider({ children }) {
     setAuth(value)
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(value))
-    } catch {}
+    } catch { /* Storage can be unavailable in private browsing. */ }
   }
 
   const logout = () => {
     setAuth(null)
     try {
       localStorage.removeItem(STORAGE_KEY)
-    } catch {}
+    } catch { /* Authentication state still clears in memory. */ }
   }
 
   return (
