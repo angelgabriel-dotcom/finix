@@ -5,7 +5,7 @@ import FullScreenLyrics from "./fullscreenlyrics"
 import "./bottom_player.css"
 
 export default function BottomPlayer() {
-  const { currentArtist, audioUrl, audioSourceType, currentSongTitle, playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef } = useMusic()
+  const { currentArtist, audioUrl, audioSourceType, currentSongTitle, playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef, playbackQueue, setQueueIndex, queueIndex, setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
   const fullAudioRef = useRef(null)
   const lastTrackKeyRef = useRef("")
   const [readyUrl, setReadyUrl] = useState("")
@@ -18,6 +18,45 @@ export default function BottomPlayer() {
   const trackKey = `${currentArtist?.name || ""}:${currentSongTitle || ""}`
   const isLoading = !playbackError && (!audioUrl || readyUrl !== audioUrl)
   const hasEnded = Boolean(audioUrl) && endedUrl === audioUrl
+
+  const handleTrackEnded = async () => {
+    playbackRef.current.time = 0
+    playbackRef.current.playing = false
+    setPlaybackNotice("")
+    setEndedUrl(audioUrl)
+
+    const nextIndex = playbackQueue.length ? (queueIndex + 1 + playbackQueue.length) % playbackQueue.length : -1
+    const nextTrack = playbackQueue[nextIndex]
+    if (!nextTrack || !currentArtist?.name) {
+      const audio = fullAudioRef.current
+      if (audio && audioUrl) {
+        audio.currentTime = 0
+        audio.play().catch(() => setPlaybackError("Audio couldn’t restart. Please try again."))
+      }
+      return
+    }
+
+    setQueueIndex(nextIndex)
+    setPlaybackError("")
+    setPlaybackNotice("Finding next track…")
+    setCurrentArtist(currentArtist)
+    setCurrentSongTitle(nextTrack.title)
+    setAudioUrl("")
+    try {
+      const params = new URLSearchParams({ query: `${currentArtist.name} ${nextTrack.title}` })
+      if (nextTrack.id) params.set("track_id", String(nextTrack.id))
+      if (Number(nextTrack.duration) > 0) params.set("duration", String(nextTrack.duration))
+      const response = await fetch(`http://localhost:8000/resolve-track?${params}`)
+      if (!response.ok) throw new Error("Track source lookup failed")
+      const source = await response.json()
+      if (!source.url || !source.type) throw new Error("No playable source was found")
+      setAudioUrl(source.url, source.type)
+      setPlaybackNotice("")
+    } catch {
+      setPlaybackNotice("")
+      setPlaybackError("Could not find the next track. Please choose another song.")
+    }
+  }
 
   useEffect(() => {
     const media = fullAudioRef.current
@@ -81,11 +120,15 @@ export default function BottomPlayer() {
         if (cancelled) return
         setLyrics(data.lyrics || "")
         if (data.synced) {
-          const lines = data.synced.split("\n").map(line => {
-            const match = line.match(/\[(\d+):(\d+\.\d+)\](.*)/)
-            if (!match) return null
-            return { time: Number(match[1]) * 60 + Number(match[2]), text: match[3].trim() }
-          }).filter(Boolean)
+          const lines = data.synced.split("\n").flatMap(line => {
+            const timestamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)]
+            if (!timestamps.length) return []
+            const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim()
+            return timestamps.map(([, minutes, seconds]) => ({
+              time: Number(minutes) * 60 + Number(seconds),
+              text
+            }))
+          }).sort((a, b) => a.time - b.time)
           setSyncedLyrics(lines)
         } else {
           setSyncedLyrics([])
@@ -100,7 +143,49 @@ export default function BottomPlayer() {
     return () => { cancelled = true }
   }, [currentArtist, currentSongTitle])
 
-  const activeLine = syncedLyrics.reduce((active, line, index) => line.time <= currentTime ? index : active, 0)
+  useEffect(() => {
+    const audio = fullAudioRef.current
+    if (!audio) return undefined
+    let frame = null
+    let lastUpdate = -1
+    const syncLyricsToAudio = () => {
+      frame = null
+      const time = audio.currentTime
+      if (lastUpdate < 0 || Math.abs(time - lastUpdate) >= 0.07) {
+        lastUpdate = time
+        setCurrentTime(time)
+        playbackRef.current.time = time
+      }
+      if (!audio.paused && !audio.ended) frame = requestAnimationFrame(syncLyricsToAudio)
+    }
+    const start = () => {
+      if (frame === null) frame = requestAnimationFrame(syncLyricsToAudio)
+    }
+    const stop = () => {
+      if (frame !== null) cancelAnimationFrame(frame)
+      frame = null
+    }
+    const syncAfterSeek = () => {
+      lastUpdate = audio.currentTime
+      setCurrentTime(audio.currentTime)
+    }
+    audio.addEventListener("play", start)
+    audio.addEventListener("pause", stop)
+    audio.addEventListener("seeked", syncAfterSeek)
+    if (!audio.paused) start()
+    return () => {
+      stop()
+      audio.removeEventListener("play", start)
+      audio.removeEventListener("pause", stop)
+      audio.removeEventListener("seeked", syncAfterSeek)
+    }
+  }, [audioUrl, playbackRef])
+
+  let activeLine = -1
+  for (let index = 0; index < syncedLyrics.length; index += 1) {
+    if (syncedLyrics[index].time > currentTime) break
+    activeLine = index
+  }
   if (!audioUrl && !currentSongTitle) return null
 
   return (
@@ -136,12 +221,7 @@ export default function BottomPlayer() {
             setCurrentTime(event.currentTarget.currentTime)
             playbackRef.current.time = event.currentTarget.currentTime
           }}
-          onEnded={() => {
-            playbackRef.current.time = 0
-            playbackRef.current.playing = false
-            setPlaybackNotice("")
-            setEndedUrl(audioUrl)
-          }}
+          onEnded={handleTrackEnded}
           onPlay={() => { playbackRef.current.playing = true; setEndedUrl("") }}
           onPause={() => { playbackRef.current.playing = false }}
           onError={() => setPlaybackError("Audio couldn’t load. Please try another track.")} />}

@@ -10,6 +10,8 @@ export function MusicProvider({ children }) {
   const [currentSongTitle, setCurrentSongTitle] = useState("")
   const [playbackError, setPlaybackError] = useState("")
   const [playbackNotice, setPlaybackNotice] = useState("")
+  const [playbackQueue, setPlaybackQueue] = useState([])
+  const [queueIndex, setQueueIndex] = useState(-1)
   const playbackRef = useRef({ time: 0, playing: false })
   const setAudioUrl = useCallback((url, type = "progressive") => {
     if (!url) playbackRef.current = { time: 0, playing: false }
@@ -22,7 +24,8 @@ export function MusicProvider({ children }) {
       currentArtist, setCurrentArtist,
       audioUrl, setAudioUrl, audioSourceType,
       currentSongTitle, setCurrentSongTitle,
-      playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef
+      playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef,
+      playbackQueue, setPlaybackQueue, queueIndex, setQueueIndex
     }}>
       {children}
     </MusicContext.Provider>

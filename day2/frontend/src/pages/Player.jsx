@@ -67,7 +67,7 @@ export default function Player() {
   const requestedSongTitle = requestedSong?.title
   const requestedSongDuration = requestedSong?.duration
   const navigate = useNavigate()
-  const { setCurrentArtist, setAudioUrl, setCurrentSongTitle, setPlaybackError, setPlaybackNotice } = useMusic()
+  const { setCurrentArtist, setAudioUrl, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex } = useMusic()
   const playRequest = useRef(0)
   const sourceCache = useRef(new Map())
   const sourceRequests = useRef(new Map())
@@ -166,6 +166,8 @@ export default function Player() {
     const requestId = ++playRequest.current
     setPlaybackError("")
     setPlaybackNotice("Finding full track…")
+    setPlaybackQueue([])
+    setQueueIndex(-1)
     setAudioUrl("")
     setCurrentArtist(artist)
     setCurrentSongTitle(requestedSongTitle)
@@ -184,7 +186,21 @@ export default function Player() {
       }
     })
     return () => { active = false }
-  }, [artist, requestedSongId, requestedSongTitle, requestedSongDuration, setAudioUrl, setCurrentArtist, setCurrentSongTitle, setPlaybackError, setPlaybackNotice])
+  }, [artist, requestedSongId, requestedSongTitle, requestedSongDuration, setAudioUrl, setCurrentArtist, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex])
+
+  useEffect(() => {
+    if (!requestedSongTitle || !profile) return
+    const lists = [profile.trending || [], profile.recent || []]
+    const list = lists.find(items => items.some(track => requestedSongId
+      ? String(track.id) === String(requestedSongId)
+      : track.title === requestedSongTitle))
+    if (!list) return
+    const index = list.findIndex(track => requestedSongId
+      ? String(track.id) === String(requestedSongId)
+      : track.title === requestedSongTitle)
+    setPlaybackQueue(list)
+    setQueueIndex(index)
+  }, [profile, requestedSongId, requestedSongTitle, setPlaybackQueue, setQueueIndex])
 
   const handlePlay = async track => {
     const key = String(track.id || track.title)
@@ -204,6 +220,8 @@ export default function Player() {
       const list = trending.some(item => String(item.id) === key) ? trending
         : recent.some(item => String(item.id) === key) ? recent : []
       const index = list.findIndex(item => String(item.id) === key)
+      setPlaybackQueue(list)
+      setQueueIndex(index)
       const nextTrack = index >= 0 ? list[index + 1] : null
       if (nextTrack) {
         void getPlaybackSource(nextTrack, artistName, sourceCache.current, sourceRequests.current, true).catch(() => {})

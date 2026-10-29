@@ -178,14 +178,13 @@ export default function FullScreenLyrics({
                         scale: isActive ? 1.08 : 1,
                         color: isActive ? "#c5f36a" : "#a4ab9f"
                       }}
-                      transition={{ duration: reduceMotion ? 0 : 0.25, ease: "easeOut" }}
+                      transition={{ duration: 0 }}
                       style={{
                         fontSize: isActive ? "26px" : "19px",
                         fontWeight: isActive ? "700" : "500",
                         lineHeight: "1.6",
                         marginBottom: "18px",
                         textShadow: isActive && !reduceMotion ? "0 0 24px rgba(197,243,106,.4)" : "none",
-                        transition: "font-size 0.3s ease"
                       }}
                     >
                       {line.text}
