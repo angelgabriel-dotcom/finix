@@ -1,6 +1,7 @@
 import { useRef, useState, useEffect } from "react"
 import { useMusic } from "../music_context"
 import { extractArtistAndTitle } from "../utils"
+import { API_BASE_URL } from "../api"
 import FullScreenLyrics from "./fullscreenlyrics"
 import "./bottom_player.css"
 
@@ -46,7 +47,7 @@ export default function BottomPlayer() {
       const params = new URLSearchParams({ query: `${currentArtist.name} ${nextTrack.title}` })
       if (nextTrack.id) params.set("track_id", String(nextTrack.id))
       if (Number(nextTrack.duration) > 0) params.set("duration", String(nextTrack.duration))
-      const response = await fetch(`http://localhost:8000/resolve-track?${params}`)
+      const response = await fetch(`${API_BASE_URL}/resolve-track?${params}`)
       if (!response.ok) throw new Error("Track source lookup failed")
       const source = await response.json()
       if (!source.url || !source.type) throw new Error("No playable source was found")
@@ -114,7 +115,7 @@ export default function BottomPlayer() {
     if (!currentArtist || !currentSongTitle) return undefined
     let cancelled = false
     const { artist, title } = extractArtistAndTitle(currentSongTitle, currentArtist.name)
-    fetch(`http://localhost:8000/lyrics?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`)
+    fetch(`${API_BASE_URL}/lyrics?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`)
       .then(response => response.json())
       .then(data => {
         if (cancelled) return

@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { useMusic } from "../music_context"
+import { API_BASE_URL } from "../api"
 import "./Home.css"
 
 const HISTORY_KEY = "finix_recently_played"
@@ -87,7 +88,7 @@ export default function Home() {
 
   useEffect(() => {
     let active = true
-    fetch("http://localhost:8000/discover-tracks")
+    fetch(`${API_BASE_URL}/discover-tracks`)
       .then(response => {
         if (!response.ok) throw new Error("Could not load music")
         return response.json()
@@ -128,7 +129,7 @@ export default function Home() {
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       setSearchBusy(true)
-      const localResults = fetch(`http://localhost:8000/music-search?query=${encodeURIComponent(query)}`, { signal: controller.signal })
+      const localResults = fetch(`${API_BASE_URL}/music-search?query=${encodeURIComponent(query)}`, { signal: controller.signal })
         .then(response => {
           if (!response.ok) throw new Error("Search failed")
           return response.json()
@@ -145,7 +146,7 @@ export default function Home() {
             setSearchResults(current => ({ ...current, tracks: [] }))
           }
         })
-      const artistResults = fetch(`http://localhost:8000/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
+      const artistResults = fetch(`${API_BASE_URL}/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
         .then(response => response.ok ? response.json() : [])
         .then(data => {
           const artists = Array.isArray(data) ? data : []

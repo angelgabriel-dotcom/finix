@@ -1,6 +1,7 @@
 import { useLocation, useNavigate } from "react-router-dom"
 import { useEffect, useRef, useState } from "react"
 import { useMusic } from "../music_context"
+import { API_BASE_URL } from "../api"
 import "./Player.css"
 
 async function warmHlsStart(manifestUrl) {
@@ -26,7 +27,7 @@ function getPlaybackSource(track, artistName, cache, requests, warm = false) {
   const params = new URLSearchParams({ query })
   if (track.id) params.set("track_id", String(track.id))
   if (Number(track.duration) > 0) params.set("duration", String(track.duration))
-  const pending = fetch(`http://localhost:8000/resolve-track?${params}`)
+  const pending = fetch(`${API_BASE_URL}/resolve-track?${params}`)
     .then(response => {
       if (!response.ok) throw new Error("Track source lookup failed")
       return response.json()
@@ -113,7 +114,7 @@ export default function Player() {
     const deezerId = artist.deezerId || (String(artist.id || "").match(/^\d+$/) ? artist.id : "")
     if (deezerId) params.set("artist_id", deezerId)
 
-    fetch(`http://localhost:8000/artist-profile?${params}`, { signal: controller.signal })
+    fetch(`${API_BASE_URL}/artist-profile?${params}`, { signal: controller.signal })
       .then(response => {
         if (!response.ok) throw new Error("Could not load artist profile")
         return response.json()
@@ -151,7 +152,7 @@ export default function Player() {
   useEffect(() => {
     if (!bioName) return undefined
     const controller = new AbortController()
-    fetch(`http://localhost:8000/artist-bio?name=${encodeURIComponent(bioName)}`, { signal: controller.signal })
+    fetch(`${API_BASE_URL}/artist-bio?name=${encodeURIComponent(bioName)}`, { signal: controller.signal })
       .then(response => response.ok ? response.json() : { bio: "", bio_source: "" })
       .then(data => setBioResult({ key: profileKey, data }))
       .catch(error => {

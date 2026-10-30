@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
+import { API_BASE_URL } from "../api"
 import "./Discover.css"
 
 const categories = ["All", "Artists", "Songs", "Trending", "New voices", "Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"]
@@ -32,7 +33,7 @@ export default function Discover() {
 
   useEffect(() => {
     let alive = true
-    fetch("http://localhost:8000/discover-tracks")
+    fetch(`${API_BASE_URL}/discover-tracks`)
       .then(response => {
         if (!response.ok) throw new Error("Could not load chart tracks")
         return response.json()

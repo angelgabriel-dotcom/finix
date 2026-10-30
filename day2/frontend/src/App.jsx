@@ -4,6 +4,7 @@ import Discover from "./pages/Discover"
 import Register from "./pages/Register"
 import Home from "./pages/Home"
 import Player from "./pages/Player"
+import HlsTest from "./pages/HlsTest"
 import BottomPlayer from "./components/bottom_player"
 import { useAuth } from "./auth_context"
 
@@ -21,6 +22,7 @@ export default function App() {
         <Route path="/register" element={<Register />} />
         <Route path="/home" element={<RequireAuth><Home /></RequireAuth>} />
         <Route path="/player" element={<Player />} />
+        <Route path="/hls-test" element={<HlsTest />} />
       </Routes>
       <BottomPlayer />
     </BrowserRouter>

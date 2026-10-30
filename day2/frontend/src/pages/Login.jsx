@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
+import { API_BASE_URL } from "../api"
 import "./Login.css"
 
 const bars = [18, 30, 22, 42, 26, 48, 34, 56, 28, 44, 20, 38, 52, 30, 46, 24, 40, 18]
@@ -15,7 +16,7 @@ export default function Login() {
   const { login } = useAuth()
 
   useEffect(() => {
-    fetch("http://localhost:8000/artists")
+    fetch(`${API_BASE_URL}/artists`)
       .then(response => response.ok ? response.json() : [])
       .then(data => setArtists(Array.isArray(data) ? data.filter(artist => artist.image).slice(0, 8) : []))
       .catch(() => setArtists([]))
@@ -31,7 +32,7 @@ export default function Login() {
     event.preventDefault()
     setMessage("")
     try {
-      const res = await fetch("http://localhost:8000/login", {
+      const res = await fetch(`${API_BASE_URL}/login`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email, password })

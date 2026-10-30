@@ -17,6 +17,7 @@ import uuid
 from difflib import SequenceMatcher
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from fastapi import Request
 from pathlib import Path
 import json
@@ -742,3 +743,20 @@ def get_current_user(authorization: str = Header(None)):
         raise HTTPException(status_code=401, detail="Token expired")
     except jwt.InvalidTokenError:
         raise HTTPException(status_code=401, detail="Invalid token")
+
+
+FRONTEND_DIST = Path(__file__).with_name("frontend") / "dist"
+FRONTEND_ASSETS = FRONTEND_DIST / "assets"
+if FRONTEND_DIST.is_dir():
+    if FRONTEND_ASSETS.is_dir():
+        app.mount("/assets", StaticFiles(directory=FRONTEND_ASSETS), name="frontend-assets")
+
+    @app.get("/{frontend_path:path}", include_in_schema=False)
+    async def frontend_app(frontend_path: str):
+        index_path = FRONTEND_DIST / "index.html"
+        requested_path = (FRONTEND_DIST / frontend_path).resolve()
+        try:
+            requested_path.relative_to(FRONTEND_DIST.resolve())
+        except ValueError:
+            requested_path = index_path
+        return FileResponse(requested_path if requested_path.is_file() else index_path)
