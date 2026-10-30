@@ -13,6 +13,10 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from project_env import load_project_env
+
+load_project_env()
+
 TRACK_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,80}$")
 PACKAGER_VERSION = "aac-fmp4-v1"
 
@@ -35,12 +39,33 @@ def content_type(path: Path) -> str:
     return "application/octet-stream"
 
 
-def upload_version(directory: Path, track_id: str, version: str) -> None:
+def validate_package(directory: Path) -> None:
+    manifest = directory / "index.m3u8"
+    if not manifest.is_file():
+        raise RuntimeError("Generated HLS package has no manifest")
+    segments = [
+        line.strip()
+        for line in manifest.read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if not segments or any(
+        Path(segment).name != segment or "/" in segment or "\\" in segment
+        for segment in segments
+    ):
+        raise RuntimeError("Generated manifest contains no segments or unsafe paths")
+    if any(not (directory / segment).is_file() for segment in segments):
+        raise RuntimeError("Generated manifest references a missing media segment")
+    init_segment = directory / "init.mp4"
+    if not init_segment.is_file() or init_segment.stat().st_size == 0:
+        raise RuntimeError("Generated HLS package has no fMP4 initialization segment")
+
+
+def upload_version(directory: Path, track_id: str, version: str) -> str:
     bucket = os.environ.get("FINIX_R2_BUCKET", "").strip()
     if not bucket:
         if os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").strip():
             raise RuntimeError("FINIX_HLS_PUBLIC_BASE_URL requires an R2 upload bucket")
-        return
+        return "local"
 
     endpoint = os.environ.get("FINIX_R2_ENDPOINT_URL", "").strip()
     access_key = os.environ.get("AWS_ACCESS_KEY_ID", "").strip()
@@ -74,6 +99,7 @@ def upload_version(directory: Path, track_id: str, version: str) -> None:
                 "CacheControl": "public, max-age=31536000, immutable",
             },
         )
+    return "r2"
 
 
 def package_track(
@@ -88,8 +114,15 @@ def package_track(
         raise ValueError("Source must be a local audio file")
     if not TRACK_ID_RE.fullmatch(track_id):
         raise ValueError("Track ID must contain only letters, digits, '_' or '-' (max 80)")
+    if track_id.casefold() in {"your_deezer_track_id", "deezer_track_id"}:
+        raise ValueError("Replace the example track ID with the actual catalog track ID")
     if len(rights_reference.strip()) < 4:
         raise ValueError("Provide a license or ownership reference for this asset")
+    if rights_reference.strip().casefold() in {
+        "your_license_or_ownership_reference",
+        "license_or_ownership_reference",
+    }:
+        raise ValueError("Replace the example with a real license or ownership reference")
     if not 2.0 <= segment_seconds <= 10.0:
         raise ValueError("Segment duration must be between 2 and 10 seconds")
 
@@ -97,7 +130,9 @@ def package_track(
     track_root = root / track_id
     track_root.mkdir(parents=True, exist_ok=True)
     source_digest = sha256_file(source)
-    version = f"{PACKAGER_VERSION}-{source_digest[:16]}"
+    settings = f"{PACKAGER_VERSION}|aac|128k|48000|{segment_seconds:.6g}|fmp4"
+    settings_digest = hashlib.sha256(settings.encode()).hexdigest()[:8]
+    version = f"{PACKAGER_VERSION}-{source_digest[:12]}-{settings_digest}"
     version_dir = track_root / version
     manifest = version_dir / "index.m3u8"
 
@@ -116,32 +151,22 @@ def package_track(
                 str(temporary / "index.m3u8"),
             ]
             subprocess.run(command, check=True, timeout=900)
-            generated_manifest = temporary / "index.m3u8"
-            if not generated_manifest.is_file():
-                raise RuntimeError("FFmpeg completed without generating an HLS manifest")
-            segments = [
-                line.strip() for line in generated_manifest.read_text(encoding="utf-8").splitlines()
-                if line.strip() and not line.startswith("#")
-            ]
-            if not segments or any(Path(segment).name != segment for segment in segments):
-                raise RuntimeError("Generated manifest contains no segments or unsafe paths")
-            if any(not (temporary / segment).is_file() for segment in segments):
-                raise RuntimeError("Generated manifest references a missing media segment")
-            if not (temporary / "init.mp4").is_file():
-                raise RuntimeError("Generated HLS package has no fMP4 initialization segment")
+            validate_package(temporary)
 
             os.replace(temporary, version_dir)
         except Exception:
             shutil.rmtree(temporary, ignore_errors=True)
             raise
 
-    upload_version(version_dir, track_id, version)
+    validate_package(version_dir)
+    storage = upload_version(version_dir, track_id, version)
     pointer = {
         "track_id": track_id,
         "version": version,
         "source_sha256": source_digest,
         "rights_reference": rights_reference.strip(),
         "packager": PACKAGER_VERSION,
+        "storage": storage,
         "segment_seconds": segment_seconds,
         "packaged_at": datetime.now(timezone.utc).isoformat(),
     }

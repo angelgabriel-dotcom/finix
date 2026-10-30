@@ -1,5 +1,7 @@
 # HLS audio delivery
 
+For a fresh checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET`. Generate one with `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`. Leave the R2 variables empty for local HLS playback.
+
 The player can use pre-packaged, authorized audio assets as HLS VOD. The existing YouTube-derived source stays on its progressive byte-range path; it is never copied into the HLS package or uploaded to R2.
 
 ## Package an authorized master
@@ -13,7 +15,7 @@ python3 media_ingest.py DEEZER_TRACK_ID /srv/licensed-audio/track.m4a \
 
 The tool writes versioned AAC/fMP4 HLS files under `media/hls/<track-id>/<version>/`, validates the generated manifest and segments, and atomically updates `current.json` only after packaging succeeds. Four-second segments are the initial setting; tune this with measured startup and rebuffering data.
 
-For Cloudflare R2 uploads, set these environment variables on the ingest machine:
+For local playback, leave `FINIX_HLS_PUBLIC_BASE_URL` unset and the API serves package files from `/hls-media/`. For Cloudflare R2 uploads, put these settings in the project `.env` file on the ingest machine, or export them in the process environment. The ingest command loads `.env` automatically; process environment values take precedence.
 
 ```text
 FINIX_R2_BUCKET=finix-audio
@@ -22,7 +24,7 @@ AWS_ACCESS_KEY_ID=<R2 access key>
 AWS_SECRET_ACCESS_KEY=<R2 secret>
 ```
 
-Install the optional `boto3` dependency before using R2. The bucket needs a custom domain and a CORS policy allowing `GET` and `HEAD` from the Finix web origins. Direct CDN URLs are public unless access controls or signed URLs are added; only package assets intended for public playback. Configure the media domain in the API:
+Install `boto3` before using R2. The bucket needs a custom domain and a CORS policy allowing `GET` and `HEAD` from the Finix web origins. Direct CDN URLs are public unless access controls or signed URLs are added; only package assets intended for public playback. Put the media domain in the API `.env` file or process environment; the API loads `.env` automatically and process environment values take precedence. The packager records whether each version is local or uploaded, so local packages continue to use the API route even when an R2 domain is configured:
 
 ```text
 FINIX_HLS_PUBLIC_BASE_URL=https://media.example.com

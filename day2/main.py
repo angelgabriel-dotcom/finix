@@ -11,6 +11,9 @@ import asyncio
 import random
 import time
 import re
+import shutil
+import tempfile
+import uuid
 from difflib import SequenceMatcher
 from fastapi.responses import FileResponse
 from fastapi.responses import StreamingResponse
@@ -20,6 +23,10 @@ import json
 import httpx
 import jwt
 import os
+from project_env import load_project_env
+
+load_project_env()
+
 from datetime import datetime, timedelta
 from fastapi import Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
@@ -44,7 +51,9 @@ app.add_middleware(
 
 
 
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-this")
+JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
+if not JWT_SECRET:
+    raise RuntimeError("Set JWT_SECRET in the environment or project .env before starting the API")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24 * 7  # 1 week
 
@@ -53,6 +62,11 @@ _stream_url_cache: dict[str, tuple[float, str, str]] = {}
 _STREAM_URL_TTL = 240
 HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", Path(__file__).with_name("media") / "hls")).expanduser()
 HLS_PUBLIC_BASE_URL = os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").rstrip("/")
+
+
+def _youtube_runtime_options() -> dict:
+    deno = os.environ.get("DENO_BINARY") or shutil.which("deno")
+    return {"js_runtimes": {"deno": {"path": deno}}} if deno else {}
 
 
 def _youtube_audio_url(video_id: str):
@@ -65,7 +79,7 @@ def _youtube_audio_url(video_id: str):
         "format": "bestaudio/best",
         "quiet": True,
         "no_warnings": True,
-        "js_runtimes": {"deno": {"path": "/home/student/.deno/bin/deno"}},
+        **_youtube_runtime_options(),
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
@@ -88,11 +102,13 @@ def create_token(email: str):
 
 @app.get("/search")
 def search(song: str):
+    download_root = Path(tempfile.gettempdir()) / "finix-downloads"
+    download_root.mkdir(parents=True, exist_ok=True)
     ydl_opts = {
         'format': 'bestaudio/best',
-        'outtmpl': f'{song}.%(ext)s',
+        'outtmpl': str(download_root / f'{uuid.uuid4().hex}.%(ext)s'),
         'quiet': True,
-        'js_runtimes': {'deno': {'path': '/home/student/.deno/bin/deno'}},
+        **_youtube_runtime_options(),
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"ytsearch1:{song}", download=True)
@@ -108,12 +124,21 @@ async def stream(video_id: str, request: Request):
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Could not resolve audio source") from exc
 
-    media_type = "audio/webm" if ext == "webm" else f"audio/{ext}"
+    media_type = {
+        "webm": "audio/webm",
+        "m4a": "audio/mp4",
+        "mp4": "audio/mp4",
+        "mp3": "audio/mpeg",
+        "opus": "audio/ogg",
+        "ogg": "audio/ogg",
+        "aac": "audio/aac",
+        "wav": "audio/wav",
+    }.get(ext, "application/octet-stream")
     range_header = request.headers.get("range")
 
     client = httpx.AsyncClient(timeout=httpx.Timeout(None))
 
-    upstream_headers = {}
+    upstream_headers = {"Accept-Encoding": "identity"}
     if range_header:
         upstream_headers["Range"] = range_header
 
@@ -136,7 +161,7 @@ async def stream(video_id: str, request: Request):
 
     async def proxy():
         try:
-            async for chunk in upstream_resp.aiter_bytes(chunk_size=65536):
+            async for chunk in upstream_resp.aiter_bytes(chunk_size=4096):
                 yield chunk
         finally:
             await upstream_resp.aclose()
@@ -162,7 +187,7 @@ async def get_songs(artist: str):
     ydl_opts = {
         'quiet': True,
         'extract_flat': True,
-        'js_runtimes': {'deno': {'path': '/home/student/.deno/bin/deno'}},
+        **_youtube_runtime_options(),
     }
     def search_youtube():
         with yt_dlp.YoutubeDL(ydl_opts) as ydl:
@@ -194,11 +219,16 @@ async def resolve_track(request: Request, query: str, track_id: str = "", durati
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", version):
                 raise ValueError("Invalid HLS package version")
             manifest = HLS_ROOT / track_id / version / "index.m3u8"
-            if manifest.is_file():
+            storage = pointer.get("storage", "local")
+            if storage not in {"local", "r2"}:
+                raise ValueError("Invalid HLS storage type")
+            local_manifest_exists = manifest.is_file()
+            if storage == "r2" and HLS_PUBLIC_BASE_URL:
+                media_url = f"{HLS_PUBLIC_BASE_URL}/{track_id}/{version}/index.m3u8"
+                return {"id": track_id, "type": "hls", "url": media_url}
+            if local_manifest_exists:
                 local_url = f"/hls-media/{track_id}/{version}/index.m3u8"
-                media_url = f"{HLS_PUBLIC_BASE_URL}/{track_id}/{version}/index.m3u8" if HLS_PUBLIC_BASE_URL else (
-                    f"{str(request.base_url).rstrip('/')}{local_url}" if request else local_url
-                )
+                media_url = f"{str(request.base_url).rstrip('/')}{local_url}" if request else local_url
                 return {"id": track_id, "type": "hls", "url": media_url}
         except (OSError, ValueError, json.JSONDecodeError):
             # No complete local package means the progressive source remains available.
@@ -209,7 +239,7 @@ async def resolve_track(request: Request, query: str, track_id: str = "", durati
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
-            "js_runtimes": {"deno": {"path": "/home/student/.deno/bin/deno"}},
+            **_youtube_runtime_options(),
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             result = ydl.extract_info(f"ytsearch5:{term}", download=False)
@@ -613,7 +643,7 @@ async def artist_bio(name: str):
         return {"bio": "", "bio_source": ""}
 
 
-GENIUS_TOKEN = os.environ.get("XISv1wv-jn8yot-VaetyHZEJAXsg7OKu1aUtP2NUxrtUFcaUrEqoUDIZIbf-djcR")
+GENIUS_TOKEN = os.environ.get("GENIUS_TOKEN", "").strip()
 
 async def fetch_synced_lyrics(artist: str, title: str):
     def _search():
@@ -631,6 +661,8 @@ async def fetch_synced_lyrics(artist: str, title: str):
     return None
 
 async def fetch_genius_lyrics(artist: str, title: str):
+    if not GENIUS_TOKEN:
+        return None
     async with httpx.AsyncClient(timeout=8.0) as client:
         search_res = await client.get(
             "https://api.genius.com/search",

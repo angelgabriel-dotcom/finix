@@ -143,44 +143,6 @@ export default function BottomPlayer() {
     return () => { cancelled = true }
   }, [currentArtist, currentSongTitle])
 
-  useEffect(() => {
-    const audio = fullAudioRef.current
-    if (!audio) return undefined
-    let frame = null
-    let lastUpdate = -1
-    const syncLyricsToAudio = () => {
-      frame = null
-      const time = audio.currentTime
-      if (lastUpdate < 0 || Math.abs(time - lastUpdate) >= 0.07) {
-        lastUpdate = time
-        setCurrentTime(time)
-        playbackRef.current.time = time
-      }
-      if (!audio.paused && !audio.ended) frame = requestAnimationFrame(syncLyricsToAudio)
-    }
-    const start = () => {
-      if (frame === null) frame = requestAnimationFrame(syncLyricsToAudio)
-    }
-    const stop = () => {
-      if (frame !== null) cancelAnimationFrame(frame)
-      frame = null
-    }
-    const syncAfterSeek = () => {
-      lastUpdate = audio.currentTime
-      setCurrentTime(audio.currentTime)
-    }
-    audio.addEventListener("play", start)
-    audio.addEventListener("pause", stop)
-    audio.addEventListener("seeked", syncAfterSeek)
-    if (!audio.paused) start()
-    return () => {
-      stop()
-      audio.removeEventListener("play", start)
-      audio.removeEventListener("pause", stop)
-      audio.removeEventListener("seeked", syncAfterSeek)
-    }
-  }, [audioUrl, playbackRef])
-
   let activeLine = -1
   for (let index = 0; index < syncedLyrics.length; index += 1) {
     if (syncedLyrics[index].time > currentTime) break

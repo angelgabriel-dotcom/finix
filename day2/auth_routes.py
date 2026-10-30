@@ -14,7 +14,10 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 
+from project_env import load_project_env
 from send_verifications import send_verification
+
+load_project_env()
 
 log = logging.getLogger("auth")
 router = APIRouter(tags=["auth"])
@@ -27,7 +30,9 @@ PBKDF2_ITERATIONS = 200_000
 MIN_PASSWORD_LENGTH = 6
 CODE_TTL_SECONDS = 600
 MAX_CODE_ATTEMPTS = 5
-JWT_SECRET = os.environ.get("JWT_SECRET", "dev-secret-change-this")  # same default as main.py
+JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
+if not JWT_SECRET:
+    raise RuntimeError("Set JWT_SECRET in the environment or project .env before starting the API")
 JWT_ALGORITHM = "HS256"
 JWT_EXPIRE_HOURS = 24 * 7
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")

@@ -1,4 +1,5 @@
 __pycache__/
+.env
 search_index.sqlite3
 search_index.sqlite3-shm
 search_index.sqlite3-wal

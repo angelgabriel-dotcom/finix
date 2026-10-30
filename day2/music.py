@@ -16,7 +16,6 @@ def music_player():
       'format': 'bestaudio/best',
       'outtmpl': f'{ask}.%(ext)s',
       'quiet': True,
-      'js_runtimes': {'deno': {'path': '/home/student/.deno/bin/deno'}},
    }
 
    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
