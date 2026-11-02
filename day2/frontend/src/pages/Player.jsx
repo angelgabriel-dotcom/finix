@@ -1,6 +1,7 @@
 import { useLocation, useNavigate } from "react-router-dom"
 import { useEffect, useRef, useState } from "react"
 import { useMusic } from "../music_context"
+import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
 import "./Player.css"
 
@@ -18,7 +19,7 @@ async function warmHlsStart(manifestUrl) {
   }))
 }
 
-function getPlaybackSource(track, artistName, cache, requests, warm = false) {
+function getPlaybackSource(track, artistName, cache, requests, token, warm = false) {
   const query = `${artistName} ${track.title}`
   const key = String(track.id || query)
   if (cache.has(key)) return Promise.resolve(cache.get(key))
@@ -27,7 +28,9 @@ function getPlaybackSource(track, artistName, cache, requests, warm = false) {
   const params = new URLSearchParams({ query })
   if (track.id) params.set("track_id", String(track.id))
   if (Number(track.duration) > 0) params.set("duration", String(track.duration))
-  const pending = fetch(`${API_BASE_URL}/resolve-track?${params}`)
+  const pending = fetch(`${API_BASE_URL}/resolve-track?${params}`, {
+    headers: { Authorization: `Bearer ${token}` },
+  })
     .then(response => {
       if (!response.ok) throw new Error("Track source lookup failed")
       return response.json()
@@ -68,6 +71,7 @@ export default function Player() {
   const requestedSongTitle = requestedSong?.title
   const requestedSongDuration = requestedSong?.duration
   const navigate = useNavigate()
+  const { token } = useAuth()
   const { setCurrentArtist, setAudioUrl, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex } = useMusic()
   const playRequest = useRef(0)
   const sourceCache = useRef(new Map())
@@ -84,6 +88,11 @@ export default function Player() {
   const bioName = profile?.artist?.name || artist?.name || ""
   const bioInfo = bioResult?.key === profileKey ? bioResult.data : null
   const bioLoading = Boolean(bioName) && !bioInfo
+
+  useEffect(() => {
+    sourceCache.current.clear()
+    sourceRequests.current.clear()
+  }, [token])
 
   useEffect(() => {
     if (!artist?.name) {
@@ -163,6 +172,10 @@ export default function Player() {
 
   useEffect(() => {
     if (!artist?.name || !requestedSongTitle) return undefined
+    if (!token) {
+      navigate("/login")
+      return undefined
+    }
     let active = true
     const requestId = ++playRequest.current
     setPlaybackError("")
@@ -172,7 +185,13 @@ export default function Player() {
     setAudioUrl("")
     setCurrentArtist(artist)
     setCurrentSongTitle(requestedSongTitle)
-    getPlaybackSource({ id: requestedSongId, title: requestedSongTitle, duration: requestedSongDuration }, artist.name, sourceCache.current, sourceRequests.current)
+    getPlaybackSource(
+      { id: requestedSongId, title: requestedSongTitle, duration: requestedSongDuration },
+      artist.name,
+      sourceCache.current,
+      sourceRequests.current,
+      token,
+    )
       .then(track => {
         if (!active || requestId !== playRequest.current || !track.url || !track.type) return
         setCurrentArtist(artist)
@@ -187,7 +206,7 @@ export default function Player() {
       }
     })
     return () => { active = false }
-  }, [artist, requestedSongId, requestedSongTitle, requestedSongDuration, setAudioUrl, setCurrentArtist, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex])
+  }, [artist, navigate, requestedSongId, requestedSongTitle, requestedSongDuration, setAudioUrl, setCurrentArtist, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex, token])
 
   useEffect(() => {
     if (!requestedSongTitle || !profile) return
@@ -204,6 +223,10 @@ export default function Player() {
   }, [profile, requestedSongId, requestedSongTitle, setPlaybackQueue, setQueueIndex])
 
   const handlePlay = async track => {
+    if (!token) {
+      navigate("/login")
+      return
+    }
     const key = String(track.id || track.title)
     const requestId = ++playRequest.current
     setPlaybackError("")
@@ -213,7 +236,7 @@ export default function Player() {
     setAudioUrl("")
     try {
       const artistName = profile?.artist?.name || artist.name
-      const result = await getPlaybackSource(track, artistName, sourceCache.current, sourceRequests.current)
+      const result = await getPlaybackSource(track, artistName, sourceCache.current, sourceRequests.current, token)
       if (requestId !== playRequest.current) return
       setAudioUrl(result.url, result.type)
       setPlaybackNotice("")
@@ -225,7 +248,7 @@ export default function Player() {
       setQueueIndex(index)
       const nextTrack = index >= 0 ? list[index + 1] : null
       if (nextTrack) {
-        void getPlaybackSource(nextTrack, artistName, sourceCache.current, sourceRequests.current, true).catch(() => {})
+        void getPlaybackSource(nextTrack, artistName, sourceCache.current, sourceRequests.current, token, true).catch(() => {})
       }
     } catch {
       if (requestId === playRequest.current) {

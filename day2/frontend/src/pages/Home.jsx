@@ -31,6 +31,33 @@ function mergeArtists(primary = [], fallback = []) {
   return merged
 }
 
+function localSearchResults(query, tracks = [], artists = []) {
+  const term = query.trim().toLocaleLowerCase()
+  if (term.length < 2) return { tracks: [], artists: [] }
+
+  const matchingTracks = tracks
+    .filter(track => `${track.title || ""} ${track.artist?.name || ""}`.toLocaleLowerCase().includes(term))
+    .sort((left, right) => {
+      const leftTitle = (left.title || "").toLocaleLowerCase()
+      const rightTitle = (right.title || "").toLocaleLowerCase()
+      return Number(rightTitle.startsWith(term)) - Number(leftTitle.startsWith(term))
+    })
+    .slice(0, 14)
+
+  const trackArtists = matchingTracks.map(track => ({
+    id: track.artist?.id || track.artist?.name,
+    deezerId: track.artist?.id || "",
+    name: track.artist?.name,
+    image: track.artist?.image || track.image,
+  }))
+  const matchingArtists = artists.filter(artist => artist.name?.toLocaleLowerCase().includes(term))
+
+  return {
+    tracks: matchingTracks,
+    artists: mergeArtists(matchingArtists, trackArtists).slice(0, 6),
+  }
+}
+
 function readHistory() {
   try {
     const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]")
@@ -75,6 +102,7 @@ export default function Home() {
   const [search, setSearch] = useState("")
   const [searchResults, setSearchResults] = useState({ tracks: [], artists: [] })
   const [searchBusy, setSearchBusy] = useState(false)
+  const [searchUnavailable, setSearchUnavailable] = useState(false)
   const [searchOpen, setSearchOpen] = useState(false)
   const [searchSubmitted, setSearchSubmitted] = useState(false)
   const [activeSuggestion, setActiveSuggestion] = useState(-1)
@@ -126,9 +154,14 @@ export default function Home() {
       return undefined
     }
 
+    const fallbackResults = localSearchResults(query, tracks, artists)
     const controller = new AbortController()
     const timer = window.setTimeout(() => {
       setSearchBusy(true)
+      setSearchResults(current => ({
+        tracks: current.tracks.length ? current.tracks : fallbackResults.tracks,
+        artists: mergeArtists(current.artists, fallbackResults.artists),
+      }))
       const localResults = fetch(`${API_BASE_URL}/music-search?query=${encodeURIComponent(query)}`, { signal: controller.signal })
         .then(response => {
           if (!response.ok) throw new Error("Search failed")
@@ -137,26 +170,23 @@ export default function Home() {
         .then(data => {
           setSearchResults(current => ({
             ...current,
-            tracks: Array.isArray(data.tracks) ? data.tracks : [],
+            tracks: Array.isArray(data.tracks) && data.tracks.length ? data.tracks : current.tracks,
             artists: mergeArtists(current.artists, Array.isArray(data.artists) ? data.artists : []),
           }))
         })
-        .catch(error => {
-          if (error.name !== "AbortError") {
-            setSearchResults(current => ({ ...current, tracks: [] }))
-          }
-        })
       const artistResults = fetch(`${API_BASE_URL}/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
-        .then(response => response.ok ? response.json() : [])
+        .then(response => {
+          if (!response.ok) throw new Error("Artist search failed")
+          return response.json()
+        })
         .then(data => {
           const artists = Array.isArray(data) ? data : []
           setSearchResults(current => ({ ...current, artists: mergeArtists(artists, current.artists) }))
         })
-        .catch(error => {
-          if (error.name !== "AbortError") setSearchResults(current => ({ ...current, artists: [] }))
-        })
-      Promise.allSettled([localResults, artistResults]).then(() => {
-        if (!controller.signal.aborted) setSearchBusy(false)
+      Promise.allSettled([localResults, artistResults]).then(outcomes => {
+        if (controller.signal.aborted) return
+        setSearchUnavailable(outcomes.every(outcome => outcome.status === "rejected"))
+        setSearchBusy(false)
       })
     }, 100)
 
@@ -164,7 +194,7 @@ export default function Home() {
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [search])
+  }, [artists, search, tracks])
 
   useEffect(() => {
     const handleOutsideClick = event => {
@@ -286,7 +316,16 @@ export default function Home() {
               <span className="search-glass" aria-hidden="true">⌕</span>
               <input
                 value={search}
-                onChange={event => { setSearch(event.target.value); setSearchResults({ tracks: [], artists: [] }); setSearchBusy(event.target.value.trim().length >= 2); setSearchSubmitted(false); setSearchOpen(true); setActiveSuggestion(-1) }}
+                onChange={event => {
+                  const value = event.target.value
+                  setSearch(value)
+                  setSearchResults(localSearchResults(value, tracks, artists))
+                  setSearchBusy(value.trim().length >= 2)
+                  setSearchUnavailable(false)
+                  setSearchSubmitted(false)
+                  setSearchOpen(true)
+                  setActiveSuggestion(-1)
+                }}
                 onFocus={() => setSearchOpen(true)}
                 onKeyDown={handleSearchKeyDown}
                 placeholder="What do you want to listen to?"
@@ -296,11 +335,12 @@ export default function Home() {
                 role="combobox"
                 aria-autocomplete="list"
               />
-              {search && <button className="search-clear" onClick={() => { setSearch(""); setSearchOpen(false); setSearchSubmitted(false); setPage(1) }} aria-label="Clear search">×</button>}
+              {search && <button className="search-clear" onClick={() => { setSearch(""); setSearchResults({ tracks: [], artists: [] }); setSearchBusy(false); setSearchUnavailable(false); setSearchOpen(false); setSearchSubmitted(false); setPage(1) }} aria-label="Clear search">×</button>}
             </label>
 
             {searchOpen && search.trim().length >= 2 && <div className="search-dropdown" id="home-search-results" role="listbox">
               {searchBusy && suggestionItems.length === 0 && <div className="search-dropdown-status">Searching songs and artists…</div>}
+              {searchUnavailable && suggestionItems.length > 0 && <div className="search-dropdown-status">Showing loaded music. Live search is temporarily unavailable.</div>}
               {suggestionItems.length > 0 && <>
                 {searchResults.tracks.length > 0 && <div className="search-group-label">SONGS</div>}
                 {searchResults.tracks.slice(0, 5).map((track, index) => <button key={`track-${track.id}`} className={`search-result ${activeSuggestion === index ? "active" : ""}`} role="option" aria-selected={activeSuggestion === index} onMouseEnter={() => setActiveSuggestion(index)} onMouseDown={event => { event.preventDefault(); playTrack(track) }}>
@@ -317,7 +357,7 @@ export default function Home() {
                 })}
                 <button className="show-search-results" onMouseDown={event => { event.preventDefault(); setSearchSubmitted(true); setSearchOpen(false) }}>Show all results for “{search.trim()}” <span>→</span></button>
               </>}
-              {!searchBusy && !suggestionItems.length && <div className="search-dropdown-status">No matches found. Press Enter to search again.</div>}
+              {!searchBusy && !suggestionItems.length && <div className="search-dropdown-status">{searchUnavailable ? "Search service is unavailable. Check that the API is running." : "No matches found. Press Enter to search again."}</div>}
             </div>}
           </div>
           <div className="topbar-user"><span>{email}</span><button onClick={handleLogout} aria-label="Log out">↗</button></div>
@@ -329,7 +369,7 @@ export default function Home() {
               <div className="home-section-heading search-page-heading"><div><span className="home-eyebrow">FINIX SEARCH</span><h1>Results for “{search.trim()}”</h1></div><button className="clear-search-page" onClick={() => { setSearch(""); setSearchSubmitted(false) }}>Clear search</button></div>
               {searchResults.tracks.length > 0 && <div className="search-results-section"><div className="home-section-heading"><h2>Songs</h2></div><div className="home-track-grid search-track-grid">{searchResults.tracks.map((track, index) => <TrackCard key={`search-${track.id}`} track={track} index={index} onPlay={playTrack} />)}</div></div>}
               {searchResults.artists.length > 0 && <div className="search-results-section"><div className="home-section-heading"><h2>Artists</h2></div><div className="home-artist-grid">{searchResults.artists.map(artist => <ArtistCard key={`search-artist-${artist.id}`} artist={artist} onOpen={openArtist} />)}</div></div>}
-              {!searchBusy && !searchResults.tracks.length && !searchResults.artists.length && <p className="home-empty-state">{search.trim().length < 2 ? "Type at least two letters to search." : "No songs or artists matched your search."}</p>}
+              {!searchBusy && !searchResults.tracks.length && !searchResults.artists.length && <p className="home-empty-state">{search.trim().length < 2 ? "Type at least two letters to search." : searchUnavailable ? "Search service is unavailable. Check that the API is running." : "No songs or artists matched your search."}</p>}
               {searchBusy && <p className="home-empty-state">Searching songs and artists…</p>}
             </section>
           ) : (

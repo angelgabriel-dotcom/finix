@@ -1,47 +1,49 @@
-from fastapi import FastAPI
-from pydantic import BaseModel
-import yt_dlp
-from fastapi.middleware.cors import CORSMiddleware
-import httpx
-from send_verifications import send_verification
-from bs4 import BeautifulSoup
-import os
-import syncedlyrics
 import asyncio
+import json
+import logging
+import os
 import random
-import time
 import re
 import shutil
-import tempfile
-import uuid
+import threading
+import time
 from difflib import SequenceMatcher
-from fastapi.responses import FileResponse
-from fastapi.responses import StreamingResponse
-from fastapi.staticfiles import StaticFiles
-from fastapi import Request
 from pathlib import Path
-import json
+from urllib.parse import quote
+
 import httpx
 import jwt
-import os
+import syncedlyrics
+import yt_dlp
+from bs4 import BeautifulSoup
+from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
+from fastapi.concurrency import run_in_threadpool
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+
 from project_env import load_project_env
 
 load_project_env()
 
-from datetime import datetime, timedelta
-from fastapi import Header, HTTPException
-from fastapi.concurrency import run_in_threadpool
 from auth_routes import router as auth_router
+from rate_limit import limiter
 from search_index import artist_catalog_tracks, catalog_tracks, search_catalog, upsert_tracks
+from security import create_stream_ticket, decode_access_token, decode_stream_ticket
 
+log = logging.getLogger("finix.api")
 
-
+_configured_cors_origins = [
+    origin.strip().rstrip("/")
+    for origin in os.environ.get("FINIX_CORS_ORIGINS", "").split(",")
+    if origin.strip()
+]
 
 app = FastAPI()
 app.include_router(auth_router)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173"],
+    allow_origins=["http://localhost:5173", *_configured_cors_origins],
     # Vite may fall back to another 517x port, and browsers treat 127.0.0.1
     # and localhost as distinct origins even when they reach the same machine.
     allow_origin_regex=r"^http://(localhost|127\.0\.0\.1):517[0-9]$",
@@ -50,19 +52,47 @@ app.add_middleware(
 
 )
 
-
-
-JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
-if not JWT_SECRET:
-    raise RuntimeError("Set JWT_SECRET in the environment or project .env before starting the API")
-JWT_ALGORITHM = "HS256"
-JWT_EXPIRE_HOURS = 24 * 7  # 1 week
-
 # YouTube audio URLs are signed and expire, so keep them only briefly.
 _stream_url_cache: dict[str, tuple[float, str, str]] = {}
+_stream_url_cache_lock = threading.Lock()
 _STREAM_URL_TTL = 240
 HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", Path(__file__).with_name("media") / "hls")).expanduser()
 HLS_PUBLIC_BASE_URL = os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").rstrip("/")
+
+
+def get_current_user(authorization: str | None = Header(default=None)) -> str:
+    if not authorization or not authorization.startswith("Bearer "):
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    token = authorization.removeprefix("Bearer ").strip()
+    if not token or len(token) > 4096:
+        raise HTTPException(status_code=401, detail="Invalid token")
+    try:
+        return decode_access_token(token)
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(status_code=401, detail="Token expired") from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail="Invalid token") from exc
+
+
+def _client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(
+    request: Request,
+    bucket: str,
+    limit: int,
+    window_seconds: int,
+    identity: str | None = None,
+) -> None:
+    key = f"{bucket}:{identity or _client_address(request)}"
+    retry_after = limiter.consume(key, limit, window_seconds)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
 def _youtube_runtime_options() -> dict:
@@ -70,62 +100,51 @@ def _youtube_runtime_options() -> dict:
     return {"js_runtimes": {"deno": {"path": deno}}} if deno else {}
 
 
+def _youtube_network_options() -> dict:
+    return {
+        "socket_timeout": 10,
+        "retries": 1,
+        "extractor_retries": 1,
+        "fragment_retries": 1,
+    }
+
+
 def _youtube_audio_url(video_id: str):
-    cached = _stream_url_cache.get(video_id)
     now = time.monotonic()
-    if cached and cached[0] > now:
-        return cached[1], cached[2]
+    with _stream_url_cache_lock:
+        cached = _stream_url_cache.get(video_id)
+        if cached and cached[0] > now:
+            return cached[1], cached[2]
 
     ydl_opts = {
         "format": "bestaudio/best",
         "quiet": True,
         "no_warnings": True,
+        **_youtube_network_options(),
         **_youtube_runtime_options(),
     }
     with yt_dlp.YoutubeDL(ydl_opts) as ydl:
         info = ydl.extract_info(f"https://www.youtube.com/watch?v={video_id}", download=False)
     result = (info["url"], info.get("ext", "webm"))
-    _stream_url_cache[video_id] = (now + _STREAM_URL_TTL, *result)
-    # Bound memory if the service has been running for a long time.
-    if len(_stream_url_cache) > 500:
-        for key, value in list(_stream_url_cache.items()):
-            if value[0] <= now:
+    with _stream_url_cache_lock:
+        _stream_url_cache[video_id] = (now + _STREAM_URL_TTL, *result)
+        # Bound memory if the service has been running for a long time.
+        if len(_stream_url_cache) > 500:
+            expired = [key for key, value in _stream_url_cache.items() if value[0] <= now]
+            for key in expired:
                 _stream_url_cache.pop(key, None)
+            while len(_stream_url_cache) > 500:
+                _stream_url_cache.pop(next(iter(_stream_url_cache)))
     return result
 
-def create_token(email: str):
-    payload = {
-        "sub": email,
-        "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRE_HOURS)
-    }
-    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def _discard_stream_url(video_id: str) -> None:
+    with _stream_url_cache_lock:
+        _stream_url_cache.pop(video_id, None)
 
 
-@app.get("/search")
-def search(song: str):
-    download_root = Path(tempfile.gettempdir()) / "finix-downloads"
-    download_root.mkdir(parents=True, exist_ok=True)
-    ydl_opts = {
-        'format': 'bestaudio/best',
-        'outtmpl': str(download_root / f'{uuid.uuid4().hex}.%(ext)s'),
-        'quiet': True,
-        **_youtube_runtime_options(),
-    }
-    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-        info = ydl.extract_info(f"ytsearch1:{song}", download=True)
-        filename = ydl.prepare_filename(info['entries'][0])
-    return {"message": f"Downloaded {song}", "filename": filename}
-
-@app.get("/stream")
-async def stream(video_id: str, request: Request):
-    if not video_id or not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", video_id):
-        raise HTTPException(status_code=400, detail="Invalid video id")
-    try:
-        audio_url, ext = await run_in_threadpool(_youtube_audio_url, video_id)
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail="Could not resolve audio source") from exc
-
-    media_type = {
+def _audio_media_type(extension: str) -> str:
+    return {
         "webm": "audio/webm",
         "m4a": "audio/mp4",
         "mp4": "audio/mp4",
@@ -134,21 +153,79 @@ async def stream(video_id: str, request: Request):
         "ogg": "audio/ogg",
         "aac": "audio/aac",
         "wav": "audio/wav",
-    }.get(ext, "application/octet-stream")
-    range_header = request.headers.get("range")
+    }.get(extension, "application/octet-stream")
 
-    client = httpx.AsyncClient(timeout=httpx.Timeout(None))
+
+@app.get("/search", deprecated=True)
+def search(song: str = Query(default="", max_length=200)):
+    del song
+    raise HTTPException(
+        status_code=410,
+        detail="Server-side downloads were retired. Use /resolve-track for playback.",
+    )
+
+
+@app.get("/stream")
+async def stream(
+    request: Request,
+    video_id: str = Query(min_length=1, max_length=20),
+    ticket: str = Query(min_length=1, max_length=4096),
+):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,20}", video_id):
+        raise HTTPException(status_code=400, detail="Invalid video id")
+    try:
+        subject = decode_stream_ticket(ticket, video_id)
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(status_code=401, detail="Stream ticket expired") from exc
+    except jwt.InvalidTokenError as exc:
+        raise HTTPException(status_code=401, detail="Invalid stream ticket") from exc
+    _enforce_rate_limit(request, "stream", 180, 60, subject)
+
+    try:
+        audio_url, ext = await asyncio.wait_for(
+            run_in_threadpool(_youtube_audio_url, video_id), timeout=20.0
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="Could not resolve audio source") from exc
+
+    range_header = request.headers.get("range")
+    if range_header and (
+        len(range_header) > 100
+        or not re.fullmatch(r"bytes=\d*-\d*", range_header)
+        or range_header == "bytes=-"
+    ):
+        raise HTTPException(status_code=416, detail="Invalid byte range")
+
+    client = httpx.AsyncClient(
+        timeout=httpx.Timeout(30.0, connect=10.0),
+        follow_redirects=True,
+    )
 
     upstream_headers = {"Accept-Encoding": "identity"}
     if range_header:
         upstream_headers["Range"] = range_header
 
-    upstream_req = client.build_request("GET", audio_url, headers=upstream_headers)
+    async def open_upstream(url: str):
+        upstream_req = client.build_request("GET", url, headers=upstream_headers)
+        return await client.send(upstream_req, stream=True)
+
     try:
-        upstream_resp = await client.send(upstream_req, stream=True)
-    except httpx.HTTPError as exc:
+        upstream_resp = await open_upstream(audio_url)
+        if upstream_resp.status_code in {401, 403, 410}:
+            await upstream_resp.aclose()
+            _discard_stream_url(video_id)
+            audio_url, ext = await asyncio.wait_for(
+                run_in_threadpool(_youtube_audio_url, video_id), timeout=20.0
+            )
+            upstream_resp = await open_upstream(audio_url)
+    except Exception as exc:
         await client.aclose()
         raise HTTPException(status_code=502, detail="Audio source is unavailable") from exc
+
+    if upstream_resp.status_code not in {200, 206, 416}:
+        await upstream_resp.aclose()
+        await client.aclose()
+        raise HTTPException(status_code=502, detail="Audio source returned an invalid response")
 
     headers = {
         "Accept-Ranges": "bytes",
@@ -171,23 +248,38 @@ async def stream(video_id: str, request: Request):
     return StreamingResponse(
         proxy(),
         status_code=status_code,
-        media_type=media_type,
+        media_type=_audio_media_type(ext),
         headers=headers,
     )
+
+
 @app.get("/artists")
-async def get_artists():
+async def get_artists(request: Request):
+    _enforce_rate_limit(request, "artists", 30, 60)
     try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
+        async with httpx.AsyncClient(timeout=5.0) as client:
             res = await client.get("https://groupietrackers.herokuapp.com/api/artists")
-            return res.json()
-    except Exception:
+            res.raise_for_status()
+            data = res.json()
+            return data if isinstance(data, list) else []
+    except (httpx.HTTPError, ValueError):
         return []
 
+
 @app.get("/songs")
-async def get_songs(artist: str):
+async def get_songs(
+    request: Request,
+    artist: str = Query(min_length=1, max_length=200),
+    current_user: str = Depends(get_current_user),
+):
+    _enforce_rate_limit(request, "songs", 20, 60, current_user)
+    artist = artist.strip()
+    if not artist:
+        raise HTTPException(status_code=400, detail="An artist is required")
     ydl_opts = {
         'quiet': True,
         'extract_flat': True,
+        **_youtube_network_options(),
         **_youtube_runtime_options(),
     }
     def search_youtube():
@@ -199,20 +291,29 @@ async def get_songs(artist: str):
             ]
 
     try:
-        songs = await run_in_threadpool(search_youtube)
+        songs = await asyncio.wait_for(run_in_threadpool(search_youtube), timeout=20.0)
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Track search is temporarily unavailable") from exc
     return {"songs": songs}
 
 
 @app.get("/resolve-track")
-async def resolve_track(request: Request, query: str, track_id: str = "", duration: float = 0):
+async def resolve_track(
+    request: Request,
+    query: str = Query(min_length=2, max_length=200),
+    track_id: str = Query(default="", max_length=80),
+    duration: float = Query(default=0, ge=0, le=86_400),
+    current_user: str = Depends(get_current_user),
+):
     """Prefer pre-packaged HLS for authorized assets, then use progressive fallback."""
-    term = query.strip()[:200]
+    _enforce_rate_limit(request, "resolve-track", 40, 60, current_user)
+    term = query.strip()
     if len(term) < 2:
         raise HTTPException(status_code=400, detail="A track query is required")
+    if track_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", track_id):
+        raise HTTPException(status_code=400, detail="Invalid track id")
 
-    if track_id and re.fullmatch(r"[A-Za-z0-9_-]{1,80}", track_id):
+    if track_id:
         pointer_path = HLS_ROOT / track_id / "current.json"
         try:
             pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
@@ -240,11 +341,15 @@ async def resolve_track(request: Request, query: str, track_id: str = "", durati
             "quiet": True,
             "no_warnings": True,
             "extract_flat": True,
+            **_youtube_network_options(),
             **_youtube_runtime_options(),
         }
         with yt_dlp.YoutubeDL(opts) as ydl:
             result = ydl.extract_info(f"ytsearch5:{term}", download=False)
-        entries = [entry for entry in (result.get("entries", []) if result else []) if entry and entry.get("id")]
+        entries = [
+            entry for entry in (result.get("entries", []) if result else [])
+            if entry and re.fullmatch(r"[A-Za-z0-9_-]{1,20}", str(entry.get("id", "")))
+        ]
         if duration > 0:
             entries_with_duration = [entry for entry in entries if entry.get("duration")]
             full_length = [
@@ -272,16 +377,20 @@ async def resolve_track(request: Request, query: str, track_id: str = "", durati
         if not match:
             return None
         _youtube_audio_url(match["id"])
+        ticket = create_stream_ticket(match["id"], current_user)
         return {
             "id": match["id"], "title": match.get("title", ""),
             "duration": match.get("duration", 0), "type": "progressive",
             # Keep the signed upstream URL on the server. The frontend streams
             # through our range-aware proxy so seeking works and URLs stay private.
-            "url": f"{str(request.base_url).rstrip('/')}/stream?video_id={match['id']}",
+            "url": (
+                f"{str(request.base_url).rstrip('/')}/stream"
+                f"?video_id={match['id']}&ticket={ticket}"
+            ),
         }
 
     try:
-        track = await run_in_threadpool(search_and_resolve)
+        track = await asyncio.wait_for(run_in_threadpool(search_and_resolve), timeout=30.0)
     except Exception as exc:
         raise HTTPException(status_code=502, detail="Track resolution is temporarily unavailable") from exc
     if not track:
@@ -319,9 +428,31 @@ _discover_tracks_cache = []
 _discover_tracks_cached_at = 0.0
 
 
+def _deezer_track(song: dict) -> dict:
+    artist = song.get("artist") or {}
+    album = song.get("album") or {}
+    return {
+        "id": str(song.get("id", "")),
+        "title": song.get("title", "Untitled track"),
+        "duration": song.get("duration", 0),
+        "preview": song.get("preview", ""),
+        "artist": {
+            "id": str(artist.get("id", "")),
+            "name": artist.get("name", "Unknown artist"),
+            "image": artist.get("picture_xl")
+                or artist.get("picture_big")
+                or artist.get("picture_medium", ""),
+        },
+        "image": album.get("cover_xl")
+            or album.get("cover_big")
+            or album.get("cover_medium", ""),
+    }
+
+
 @app.get("/discover-tracks")
-async def discover_tracks():
+async def discover_tracks(request: Request):
     """Return cached chart tracks without running a YouTube search per artist."""
+    _enforce_rate_limit(request, "discover-tracks", 120, 60)
     global _discover_tracks_cache, _discover_tracks_cached_at
     if _discover_tracks_cache and time.monotonic() - _discover_tracks_cached_at < 300:
         return _discover_tracks_cache
@@ -333,24 +464,9 @@ async def discover_tracks():
             rows = response.json().get("data", [])
 
         tracks = [
-            {
-                "id": str(song.get("id", "")),
-                "title": song.get("title", "Untitled track"),
-                "duration": song.get("duration", 0),
-                "preview": song.get("preview", ""),
-                "artist": {
-                    "id": str((song.get("artist") or {}).get("id", "")),
-                    "name": (song.get("artist") or {}).get("name", "Unknown artist"),
-                    "image": (song.get("artist") or {}).get("picture_xl")
-                        or (song.get("artist") or {}).get("picture_big")
-                        or (song.get("artist") or {}).get("picture_medium", ""),
-                },
-                "image": (song.get("album") or {}).get("cover_xl")
-                    or (song.get("album") or {}).get("cover_big")
-                    or (song.get("album") or {}).get("cover_medium", ""),
-            }
+            _deezer_track(song)
             for song in rows
-            if song.get("title")
+            if isinstance(song, dict) and song.get("title")
         ]
         if not tracks:
             tracks = catalog_tracks(100)
@@ -358,7 +474,7 @@ async def discover_tracks():
         _discover_tracks_cached_at = time.monotonic()
         upsert_tracks(tracks)
         return tracks
-    except Exception:
+    except (httpx.HTTPError, ValueError, TypeError):
         if not _discover_tracks_cache:
             _discover_tracks_cache = catalog_tracks(100)
         _discover_tracks_cached_at = time.monotonic()
@@ -366,32 +482,106 @@ async def discover_tracks():
 
 
 @app.get("/music-search")
-async def music_search(query: str):
+async def music_search(
+    request: Request,
+    query: str = Query(min_length=1, max_length=100),
+):
+    _enforce_rate_limit(request, "music-search", 60, 60)
     term = query.strip()
     if len(term) < 2:
         return {"tracks": [], "artists": []}
-    return search_catalog(term)
+
+    local_results = search_catalog(term)
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=2.0)) as client:
+            response = await client.get(
+                "https://api.deezer.com/search",
+                params={"q": term, "limit": 20},
+            )
+            response.raise_for_status()
+            payload = response.json()
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+    except (httpx.HTTPError, ValueError, TypeError):
+        return local_results
+
+    live_tracks = [
+        _deezer_track(song)
+        for song in rows
+        if isinstance(song, dict) and song.get("id") and song.get("title")
+    ]
+    if live_tracks:
+        upsert_tracks(live_tracks)
+
+    tracks = []
+    track_ids = set()
+    for track in [*live_tracks, *local_results.get("tracks", [])]:
+        track_id = str(track.get("id", ""))
+        if not track_id or track_id in track_ids:
+            continue
+        track_ids.add(track_id)
+        tracks.append(track)
+        if len(tracks) >= 14:
+            break
+
+    artists = []
+    artist_keys = set()
+    live_artists = [track.get("artist") or {} for track in live_tracks]
+    for artist in [*live_artists, *local_results.get("artists", [])]:
+        name = str(artist.get("name", "")).strip()
+        key = name.casefold()
+        if not name or key in artist_keys:
+            continue
+        artist_keys.add(key)
+        artists.append({
+            "id": str(artist.get("id") or key),
+            "name": name,
+            "image": str(artist.get("image") or ""),
+        })
+        if len(artists) >= 6:
+            break
+
+    return {"tracks": tracks, "artists": artists}
+
 
 @app.get("/artist-search")
-async def artist_search(name: str):
-    async with httpx.AsyncClient() as client:
-        res = await client.get(f"https://api.deezer.com/search/artist?q={name}")
-        data = res.json()
-    
+async def artist_search(
+    request: Request,
+    name: str = Query(min_length=1, max_length=100),
+):
+    _enforce_rate_limit(request, "artist-search", 30, 60)
+    term = name.strip()
+    if len(term) < 2:
+        return {"name": term, "image": "", "bio": "", "fans": 0}
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(4.0, connect=2.0)) as client:
+            res = await client.get(
+                "https://api.deezer.com/search/artist",
+                params={"q": term, "limit": 10},
+            )
+            res.raise_for_status()
+            data = res.json()
+    except (httpx.HTTPError, ValueError):
+        return {"name": term, "image": "", "bio": "", "fans": 0}
+
     artists = data.get("data", [])
     if not artists:
-        return {"name": name, "image": "", "bio": "", "fans": 0}
+        return {"name": term, "image": "", "bio": "", "fans": 0}
     
     artist = artists[0]
     return {
-        "name": artist.get("name", name),
+        "name": artist.get("name", term),
         "image": artist.get("picture_xl", ""),
         "fans": artist.get("nb_fan", 0),
     }
 
+
 @app.get("/artist-search-live")
-async def artist_search_live(name: str):
-    term = name.strip()[:100]
+async def artist_search_live(
+    request: Request,
+    name: str = Query(min_length=1, max_length=100),
+):
+    _enforce_rate_limit(request, "artist-search-live", 60, 60)
+    term = name.strip()
     if len(term) < 2:
         return []
 
@@ -416,7 +606,7 @@ async def artist_search_live(name: str):
             for artist in artists
             if artist.get("name")
         ]
-    except httpx.HTTPError:
+    except (httpx.HTTPError, ValueError, TypeError):
         return []
 
 
@@ -454,7 +644,7 @@ async def fetch_artist_bio(client: httpx.AsyncClient, name: str) -> tuple[str, s
         extract = page_data.get("extract", "")
         source = f"https://en.wikipedia.org/?curid={page_data['pageid']}" if page_data.get("pageid") else ""
         return " ".join(extract.split())[:1100], source
-    except (httpx.HTTPError, ValueError, KeyError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return "", ""
 
 
@@ -462,6 +652,8 @@ def _profile_picks(candidates, limit: int, excluded: set[str]):
     """Choose a varied subset, avoiding the previous page load when possible."""
     unique = {}
     for track in candidates:
+        if not isinstance(track, dict):
+            continue
         track_id = str(track.get("id", ""))
         if track_id:
             unique.setdefault(track_id, track)
@@ -474,16 +666,32 @@ def _profile_picks(candidates, limit: int, excluded: set[str]):
 
 
 @app.get("/artist-profile")
-async def artist_profile(name: str, artist_id: str = "", artist_image: str = "", trending_exclude: str = "", recent_exclude: str = ""):
-    artist_name = name.strip()[:100]
-    trending_excluded = set(trending_exclude.split(",")[:300])
-    recent_excluded = set(recent_exclude.split(",")[:300])
+async def artist_profile(
+    request: Request,
+    name: str = Query(default="", max_length=100),
+    artist_id: str = Query(default="", max_length=20),
+    artist_image: str = Query(default="", max_length=2048),
+    trending_exclude: str = Query(default="", max_length=5000),
+    recent_exclude: str = Query(default="", max_length=5000),
+):
+    _enforce_rate_limit(request, "artist-profile", 30, 60)
+    artist_name = name.strip()
+    if artist_id and not artist_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid artist id")
+    trending_excluded = {
+        value for value in trending_exclude.split(",")[:300]
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value)
+    }
+    recent_excluded = {
+        value for value in recent_exclude.split(",")[:300]
+        if re.fullmatch(r"[A-Za-z0-9_-]{1,80}", value)
+    }
     if len(artist_name) < 1 and not artist_id.isdigit():
         return {"artist": {}, "bio": "", "trending": [], "recent": []}
 
     def chart_fallback():
         catalog = artist_catalog_tracks(artist_name, 200)
-        artist_image = catalog[0].get("artist", {}).get("image", "") if catalog else ""
+        fallback_image = catalog[0].get("artist", {}).get("image", "") if catalog else artist_image
         trending = _profile_picks(catalog, 5, trending_excluded)
         trending_ids = {str(track["id"]) for track in trending}
         recent = _profile_picks(
@@ -491,7 +699,7 @@ async def artist_profile(name: str, artist_id: str = "", artist_image: str = "",
             10, recent_excluded,
         )
         return {
-            "artist": {"id": artist_id, "name": artist_name, "image": artist_image},
+            "artist": {"id": artist_id, "name": artist_name, "image": fallback_image},
             "bio": "",
             "bio_source": "",
             "trending": trending,
@@ -627,13 +835,17 @@ async def artist_profile(name: str, artist_id: str = "", artist_image: str = "",
             "recent": [profile_track(track) for track in recent[:20]],
             "recent_source": recent_source,
         }
-    except (httpx.HTTPError, ValueError):
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
         return chart_fallback()
 
 
 @app.get("/artist-bio")
-async def artist_bio(name: str):
-    term = name.strip()[:100]
+async def artist_bio(
+    request: Request,
+    name: str = Query(min_length=1, max_length=100),
+):
+    _enforce_rate_limit(request, "artist-bio", 30, 60)
+    term = name.strip()
     if not term:
         return {"bio": "", "bio_source": ""}
     try:
@@ -645,104 +857,160 @@ async def artist_bio(name: str):
 
 
 GENIUS_TOKEN = os.environ.get("GENIUS_TOKEN", "").strip()
+_LYRICS_SUCCESS_TTL = 6 * 60 * 60
+_LYRICS_MISS_TTL = 10 * 60
+_LYRICS_MAX_LENGTH = 200_000
+_lyrics_cache: dict[str, tuple[float, dict]] = {}
+_lyrics_inflight: dict[str, asyncio.Task] = {}
+
+
+def _bounded_lyrics(value) -> str:
+    return str(value or "").strip()[:_LYRICS_MAX_LENGTH]
+
 
 async def fetch_synced_lyrics(artist: str, title: str):
     def _search():
         return syncedlyrics.search(f"{artist} {title}")
 
     lrc = await asyncio.to_thread(_search)
-    if lrc:
-        plain_lines = [
-            line.split("]", 1)[1].strip()
-            for line in lrc.split("\n")
-            if "]" in line
-        ]
-        plain = "\n".join(plain_lines).strip()
-        return {"lyrics": plain, "synced": lrc}
-    return None
+    if not lrc:
+        return None
+    lrc = _bounded_lyrics(lrc)
+    plain_lines = [
+        line.split("]", 1)[1].strip()
+        for line in lrc.splitlines()
+        if "]" in line
+    ]
+    plain = _bounded_lyrics("\n".join(plain_lines))
+    return {"lyrics": plain, "synced": lrc, "found": True}
+
+
+async def fetch_lrclib_lyrics(artist: str, title: str):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.0)) as client:
+        response = await client.get(
+            "https://lrclib.net/api/get",
+            params={"artist_name": artist, "track_name": title},
+        )
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        data = response.json()
+    plain = _bounded_lyrics(data.get("plainLyrics"))
+    if not plain:
+        return None
+    return {
+        "lyrics": plain,
+        "synced": _bounded_lyrics(data.get("syncedLyrics")),
+        "found": True,
+    }
+
+
+async def fetch_lyrics_ovh(artist: str, title: str):
+    async with httpx.AsyncClient(timeout=httpx.Timeout(6.0, connect=2.0)) as client:
+        artist_path = quote(artist, safe="")
+        title_path = quote(title, safe="")
+        response = await client.get(f"https://api.lyrics.ovh/v1/{artist_path}/{title_path}")
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        data = response.json()
+    lyrics = _bounded_lyrics(data.get("lyrics"))
+    return {"lyrics": lyrics, "synced": "", "found": True} if lyrics else None
+
 
 async def fetch_genius_lyrics(artist: str, title: str):
     if not GENIUS_TOKEN:
         return None
-    async with httpx.AsyncClient(timeout=8.0) as client:
+    async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=2.0)) as client:
         search_res = await client.get(
             "https://api.genius.com/search",
             params={"q": f"{artist} {title}"},
-            headers={"Authorization": f"Bearer {GENIUS_TOKEN}"}
+            headers={"Authorization": f"Bearer {GENIUS_TOKEN}"},
         )
-        search_data = search_res.json()
-        hits = search_data.get("response", {}).get("hits", [])
+        search_res.raise_for_status()
+        hits = search_res.json().get("response", {}).get("hits", [])
         if not hits:
             return None
-
-        song_url = hits[0]["result"]["url"]
-
-        page_res = await client.get(song_url)
-        soup = BeautifulSoup(page_res.text, "html.parser")
-
-        containers = soup.select("div[data-lyrics-container='true']")
-        if not containers:
+        song_url = hits[0].get("result", {}).get("url", "")
+        if not isinstance(song_url, str) or not song_url.startswith("https://genius.com/"):
             return None
 
-        lyrics_lines = []
-        for container in containers:
-            lyrics_lines.append(container.get_text(separator="\n"))
+        page_res = await client.get(song_url)
+        page_res.raise_for_status()
+        soup = BeautifulSoup(page_res.text, "html.parser")
+        containers = soup.select("div[data-lyrics-container='true']")
+        lyrics = _bounded_lyrics("\n".join(
+            container.get_text(separator="\n") for container in containers
+        ))
+        return {"lyrics": lyrics, "synced": "", "found": True} if lyrics else None
 
-        lyrics = "\n".join(lyrics_lines).strip()
-        return lyrics if lyrics else None
+
+async def _provider_result(name: str, coroutine, timeout: float):
+    try:
+        return await asyncio.wait_for(coroutine, timeout=timeout)
+    except Exception as exc:
+        log.debug("%s lyrics provider failed: %s", name, exc)
+        return None
+
+
+async def _resolve_lyrics(artist: str, title: str) -> dict:
+    synced = await _provider_result(
+        "syncedlyrics",
+        fetch_synced_lyrics(artist, title),
+        5.0,
+    )
+    if synced:
+        return synced
+
+    providers = await asyncio.gather(
+        _provider_result("lrclib", fetch_lrclib_lyrics(artist, title), 7.0),
+        _provider_result("lyrics.ovh", fetch_lyrics_ovh(artist, title), 7.0),
+        _provider_result("genius", fetch_genius_lyrics(artist, title), 10.0),
+    )
+    return next(
+        (result for result in providers if result),
+        {"lyrics": None, "synced": "", "found": False},
+    )
+
 
 @app.get("/lyrics")
-async def get_lyrics(artist: str, title: str):
-    try:
-        result = await fetch_synced_lyrics(artist, title)
-        if result:
-            return result
-    except Exception as e:
-        print(f"syncedlyrics failed: {e}")
+async def get_lyrics(
+    request: Request,
+    artist: str = Query(min_length=1, max_length=200),
+    title: str = Query(min_length=1, max_length=200),
+    current_user: str = Depends(get_current_user),
+):
+    _enforce_rate_limit(request, "lyrics", 30, 60, current_user)
+    artist = " ".join(artist.split())
+    title = " ".join(title.split())
+    if not artist or not title:
+        raise HTTPException(status_code=400, detail="Artist and title are required")
 
-    try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            res = await client.get(
-                "https://lrclib.net/api/get",
-                params={"artist_name": artist, "track_name": title}
-            )
-            if res.status_code == 200:
-                data = res.json()
-                plain = data.get("plainLyrics")
-                if plain:
-                    return {"lyrics": plain, "synced": data.get("syncedLyrics", "")}
-    except Exception as e:
-        print(f"lrclib failed: {e}")
+    key = f"{artist.casefold()}\0{title.casefold()}"
+    now = time.monotonic()
+    cached = _lyrics_cache.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
 
+    task = _lyrics_inflight.get(key)
+    if task is None:
+        task = asyncio.create_task(_resolve_lyrics(artist, title))
+        _lyrics_inflight[key] = task
     try:
-        async with httpx.AsyncClient(timeout=8.0) as client:
-            res = await client.get(f"https://api.lyrics.ovh/v1/{artist}/{title}")
-            data = res.json()
-            if "lyrics" in data and data["lyrics"].strip():
-                return {"lyrics": data["lyrics"], "synced": ""}
-    except Exception as e:
-        print(f"lyrics.ovh failed: {e}")
+        result = await asyncio.shield(task)
+    finally:
+        if task.done() and _lyrics_inflight.get(key) is task:
+            _lyrics_inflight.pop(key, None)
 
-    try:
-        genius_lyrics = await fetch_genius_lyrics(artist, title)
-        if genius_lyrics:
-            return {"lyrics": genius_lyrics, "synced": ""}
-    except Exception as e:
-        print(f"genius failed: {e}")
-
-    return {"lyrics": None, "synced": "", "found": False}
-
-def get_current_user(authorization: str = Header(None)):
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="Not authenticated")
-    token = authorization.split(" ")[1]
-    try:
-        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
-        return payload["sub"]
-    except jwt.ExpiredSignatureError:
-        raise HTTPException(status_code=401, detail="Token expired")
-    except jwt.InvalidTokenError:
-        raise HTTPException(status_code=401, detail="Invalid token")
+    ttl = _LYRICS_SUCCESS_TTL if result.get("found") else _LYRICS_MISS_TTL
+    _lyrics_cache[key] = (now + ttl, result)
+    expired = [cache_key for cache_key, value in _lyrics_cache.items() if value[0] <= now]
+    for cache_key in expired:
+        _lyrics_cache.pop(cache_key, None)
+    while len(_lyrics_cache) > 500:
+        oldest_key = min(_lyrics_cache, key=lambda cache_key: _lyrics_cache[cache_key][0])
+        _lyrics_cache.pop(oldest_key, None)
+    return result
 
 
 FRONTEND_DIST = Path(__file__).with_name("frontend") / "dist"

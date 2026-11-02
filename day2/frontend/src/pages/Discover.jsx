@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react"
+import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
@@ -17,17 +17,55 @@ function PlayIcon() {
   return <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.6c0-.5.55-.8.98-.52l6.08 4.1a1 1 0 0 1 0 1.64l-6.08 4.1A.63.63 0 0 1 5 12.4V3.6Z" fill="currentColor" /></svg>
 }
 
+function mergeArtists(primary = [], fallback = []) {
+  const merged = []
+  const seen = new Set()
+  for (const artist of [...primary, ...fallback]) {
+    const key = artist.name?.trim().toLocaleLowerCase()
+    if (!key || seen.has(key)) continue
+    seen.add(key)
+    merged.push(artist)
+  }
+  return merged
+}
+
+function localSuggestions(query, tracks = [], artists = []) {
+  const term = query.trim().toLocaleLowerCase()
+  if (term.length < 2) return { tracks: [], artists: [] }
+  const matchingTracks = tracks
+    .filter(track => `${track.title || ""} ${track.artist?.name || ""}`.toLocaleLowerCase().includes(term))
+    .slice(0, 10)
+  const trackArtists = matchingTracks.map(track => ({
+    id: track.artist?.id || track.artist?.name,
+    name: track.artist?.name,
+    image: track.artist?.image || track.image,
+  }))
+  return {
+    tracks: matchingTracks,
+    artists: mergeArtists(
+      artists.filter(artist => artist.name?.toLocaleLowerCase().includes(term)),
+      trackArtists,
+    ).slice(0, 6),
+  }
+}
+
 export default function Discover() {
   const [artists, setArtists] = useState([])
   const [tracks, setTracks] = useState([])
   const [activeArtist, setActiveArtist] = useState(0)
   const [activeCategory, setActiveCategory] = useState("All")
   const [search, setSearch] = useState("")
+  const [searchResults, setSearchResults] = useState({ tracks: [], artists: [] })
+  const [searchBusy, setSearchBusy] = useState(false)
+  const [searchOpen, setSearchOpen] = useState(false)
+  const [searchUnavailable, setSearchUnavailable] = useState(false)
+  const [activeSuggestion, setActiveSuggestion] = useState(-1)
   const [page, setPage] = useState(1)
   const [loadingArtists, setLoadingArtists] = useState(true)
   const [loadingTracks, setLoadingTracks] = useState(true)
   const [loadError, setLoadError] = useState(false)
   const [trackError, setTrackError] = useState(false)
+  const searchBoxRef = useRef(null)
   const navigate = useNavigate()
   const { isAuthenticated } = useAuth()
 
@@ -69,6 +107,64 @@ export default function Discover() {
     return () => window.clearInterval(timer)
   }, [artists])
 
+  useEffect(() => {
+    const query = search.trim()
+    if (query.length < 2) return undefined
+
+    const fallback = localSuggestions(query, tracks, artists)
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      setSearchBusy(true)
+      setSearchResults(current => ({
+        tracks: current.tracks.length ? current.tracks : fallback.tracks,
+        artists: mergeArtists(current.artists, fallback.artists),
+      }))
+
+      const trackRequest = fetch(`${API_BASE_URL}/music-search?query=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(response => {
+          if (!response.ok) throw new Error("Music search failed")
+          return response.json()
+        })
+        .then(data => {
+          setSearchResults(current => ({
+            tracks: Array.isArray(data.tracks) && data.tracks.length ? data.tracks : current.tracks,
+            artists: mergeArtists(current.artists, Array.isArray(data.artists) ? data.artists : []),
+          }))
+        })
+
+      const artistRequest = fetch(`${API_BASE_URL}/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
+        .then(response => {
+          if (!response.ok) throw new Error("Artist search failed")
+          return response.json()
+        })
+        .then(data => {
+          setSearchResults(current => ({
+            ...current,
+            artists: mergeArtists(Array.isArray(data) ? data : [], current.artists),
+          }))
+        })
+
+      Promise.allSettled([trackRequest, artistRequest]).then(outcomes => {
+        if (controller.signal.aborted) return
+        setSearchUnavailable(outcomes.every(outcome => outcome.status === "rejected"))
+        setSearchBusy(false)
+      })
+    }, 180)
+
+    return () => {
+      window.clearTimeout(timer)
+      controller.abort()
+    }
+  }, [artists, search, tracks])
+
+  useEffect(() => {
+    const closeSearch = event => {
+      if (!searchBoxRef.current?.contains(event.target)) setSearchOpen(false)
+    }
+    document.addEventListener("mousedown", closeSearch)
+    return () => document.removeEventListener("mousedown", closeSearch)
+  }, [])
+
   const visibleArtists = useMemo(() => {
     const query = search.trim().toLowerCase()
     if (!query) return artists
@@ -80,6 +176,10 @@ export default function Discover() {
     if (!query) return tracks
     return tracks.filter(track => `${track.title} ${track.artist.name}`.toLowerCase().includes(query))
   }, [tracks, search])
+  const suggestionItems = useMemo(() => [
+    ...searchResults.tracks.slice(0, 5).map(track => ({ kind: "track", item: track })),
+    ...searchResults.artists.slice(0, 5).map(artist => ({ kind: "artist", item: artist })),
+  ], [searchResults])
   const pageCount = Math.max(1, Math.ceil(visibleTracks.length / TRACKS_PER_PAGE))
   const pageTracks = visibleTracks.slice((page - 1) * TRACKS_PER_PAGE, page * TRACKS_PER_PAGE)
   const paginationItems = pageCount <= 5
@@ -92,7 +192,42 @@ export default function Discover() {
 
   const goToMusic = () => navigate(isAuthenticated ? "/home" : "/login")
   const openArtist = artist => {
+    setSearchOpen(false)
     navigate("/player", { state: { artist: { ...artist, creationDate: "", members: [], bio: "" } } })
+  }
+  const openTrack = track => {
+    setSearchOpen(false)
+    if (!isAuthenticated) {
+      navigate("/login")
+      return
+    }
+    const artist = {
+      ...(track.artist || {}),
+      image: track.artist?.image || track.image,
+      creationDate: "",
+      members: [],
+      bio: "",
+    }
+    navigate("/player", { state: { artist, song: { id: track.id, title: track.title, duration: track.duration } } })
+  }
+  const chooseSuggestion = suggestion => suggestion.kind === "track" ? openTrack(suggestion.item) : openArtist(suggestion.item)
+  const handleSearchKeyDown = event => {
+    if (event.key === "Escape") {
+      setSearchOpen(false)
+      return
+    }
+    if (event.key === "ArrowDown" && suggestionItems.length) {
+      event.preventDefault()
+      setActiveSuggestion(index => (index + 1) % suggestionItems.length)
+    }
+    if (event.key === "ArrowUp" && suggestionItems.length) {
+      event.preventDefault()
+      setActiveSuggestion(index => index <= 0 ? suggestionItems.length - 1 : index - 1)
+    }
+    if (event.key === "Enter" && activeSuggestion >= 0 && suggestionItems[activeSuggestion]) {
+      event.preventDefault()
+      chooseSuggestion(suggestionItems[activeSuggestion])
+    }
   }
   const currentArtist = artists[activeArtist % Math.max(artists.length, 1)]
 
@@ -131,11 +266,66 @@ export default function Discover() {
       <div className="discover-main">
         <header className="discover-topbar">
           <a className="mobile-brand" href="/">Finix</a>
-          <label className="discover-search">
-            <span aria-hidden="true">⌕</span>
-            <input value={search} onChange={event => { setSearch(event.target.value); setPage(1) }} placeholder="Search artists and songs" aria-label="Search artists and songs" />
-            {search && <button aria-label="Clear search" onClick={() => { setSearch(""); setPage(1) }}>×</button>}
-          </label>
+          <div className="discover-search-wrap" ref={searchBoxRef}>
+            <label className="discover-search">
+              <span aria-hidden="true">⌕</span>
+              <input
+                value={search}
+                onChange={event => {
+                  const value = event.target.value
+                  setSearch(value)
+                  setSearchResults(localSuggestions(value, tracks, artists))
+                  setSearchBusy(value.trim().length >= 2)
+                  setSearchUnavailable(false)
+                  setSearchOpen(true)
+                  setActiveSuggestion(-1)
+                  setPage(1)
+                }}
+                onFocus={() => setSearchOpen(true)}
+                onKeyDown={handleSearchKeyDown}
+                placeholder="Search artists and songs"
+                aria-label="Search artists and songs"
+                aria-expanded={searchOpen && search.trim().length >= 2}
+                aria-controls="discover-search-results"
+                role="combobox"
+                aria-autocomplete="list"
+              />
+              {search && <button aria-label="Clear search" onClick={() => { setSearch(""); setSearchResults({ tracks: [], artists: [] }); setSearchBusy(false); setSearchUnavailable(false); setSearchOpen(false); setPage(1) }}>×</button>}
+            </label>
+
+            {searchOpen && search.trim().length >= 2 && <div className="discover-search-dropdown" id="discover-search-results" role="listbox">
+              {searchBusy && !suggestionItems.length && <div className="discover-search-status">Searching songs and artists…</div>}
+              {searchResults.tracks.length > 0 && <div className="discover-search-group">SONGS</div>}
+              {searchResults.tracks.slice(0, 5).map((track, index) => <button
+                className={`discover-search-result ${activeSuggestion === index ? "active" : ""}`}
+                key={`search-track-${track.id}`}
+                role="option"
+                aria-selected={activeSuggestion === index}
+                onMouseEnter={() => setActiveSuggestion(index)}
+                onMouseDown={event => { event.preventDefault(); openTrack(track) }}
+              >
+                <img src={track.image || track.artist?.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
+                <span><strong>{track.title}</strong><small>Song · {track.artist?.name}</small></span>
+                <PlayIcon />
+              </button>)}
+              {searchResults.artists.length > 0 && <div className="discover-search-group">ARTISTS</div>}
+              {searchResults.artists.slice(0, 5).map((artist, index) => {
+                const resultIndex = Math.min(searchResults.tracks.length, 5) + index
+                return <button
+                  className={`discover-search-result ${activeSuggestion === resultIndex ? "active" : ""}`}
+                  key={`search-artist-${artist.id || artist.name}`}
+                  role="option"
+                  aria-selected={activeSuggestion === resultIndex}
+                  onMouseEnter={() => setActiveSuggestion(resultIndex)}
+                  onMouseDown={event => { event.preventDefault(); openArtist(artist) }}
+                >
+                  <img className="discover-search-artist-image" src={artist.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
+                  <span><strong>{artist.name}</strong><small>Artist</small></span>
+                </button>
+              })}
+              {!searchBusy && !suggestionItems.length && <div className="discover-search-status">{searchUnavailable ? "Search service is unavailable. Check that the API is running." : "No songs or artists found."}</div>}
+            </div>}
+          </div>
           <div className="topbar-actions">
             {!isAuthenticated && <button className="top-signup" onClick={() => navigate("/register")}>Create account</button>}
             <button className="top-login" onClick={() => navigate(isAuthenticated ? "/home" : "/login")}>{isAuthenticated ? "Open player" : "Sign in"}</button>

@@ -1,11 +1,13 @@
 import { useRef, useState, useEffect } from "react"
 import { useMusic } from "../music_context"
+import { useAuth } from "../auth_context"
 import { extractArtistAndTitle } from "../utils"
 import { API_BASE_URL } from "../api"
 import FullScreenLyrics from "./fullscreenlyrics"
 import "./bottom_player.css"
 
 export default function BottomPlayer() {
+  const { token } = useAuth()
   const { currentArtist, audioUrl, audioSourceType, currentSongTitle, playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef, playbackQueue, setQueueIndex, queueIndex, setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
   const fullAudioRef = useRef(null)
   const lastTrackKeyRef = useRef("")
@@ -37,6 +39,11 @@ export default function BottomPlayer() {
       return
     }
 
+    if (!token) {
+      setPlaybackError("Your session ended. Sign in again to continue playing.")
+      return
+    }
+
     setQueueIndex(nextIndex)
     setPlaybackError("")
     setPlaybackNotice("Finding next track…")
@@ -47,7 +54,9 @@ export default function BottomPlayer() {
       const params = new URLSearchParams({ query: `${currentArtist.name} ${nextTrack.title}` })
       if (nextTrack.id) params.set("track_id", String(nextTrack.id))
       if (Number(nextTrack.duration) > 0) params.set("duration", String(nextTrack.duration))
-      const response = await fetch(`${API_BASE_URL}/resolve-track?${params}`)
+      const response = await fetch(`${API_BASE_URL}/resolve-track?${params}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
       if (!response.ok) throw new Error("Track source lookup failed")
       const source = await response.json()
       if (!source.url || !source.type) throw new Error("No playable source was found")
@@ -112,10 +121,12 @@ export default function BottomPlayer() {
   }, [trackKey, playbackRef])
 
   useEffect(() => {
-    if (!currentArtist || !currentSongTitle) return undefined
+    if (!currentArtist || !currentSongTitle || !token) return undefined
     let cancelled = false
     const { artist, title } = extractArtistAndTitle(currentSongTitle, currentArtist.name)
-    fetch(`${API_BASE_URL}/lyrics?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`)
+    fetch(`${API_BASE_URL}/lyrics?artist=${encodeURIComponent(artist)}&title=${encodeURIComponent(title)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
       .then(response => response.json())
       .then(data => {
         if (cancelled) return
@@ -142,7 +153,7 @@ export default function BottomPlayer() {
         }
       })
     return () => { cancelled = true }
-  }, [currentArtist, currentSongTitle])
+  }, [currentArtist, currentSongTitle, token])
 
   let activeLine = -1
   for (let index = 0; index < syncedLyrics.length; index += 1) {

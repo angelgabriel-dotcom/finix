@@ -1,15 +1,23 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useContext, useState } from "react"
+import { createContext, useContext, useEffect, useState } from "react"
 
 const AuthContext = createContext(null)
 const STORAGE_KEY = "soundwave_auth"
+
+function tokenPayload(token) {
+  const encoded = token.split(".")[1]
+  if (!encoded) throw new Error("Invalid token")
+  const base64 = encoded.replace(/-/g, "+").replace(/_/g, "/")
+  const padded = base64.padEnd(Math.ceil(base64.length / 4) * 4, "=")
+  return JSON.parse(atob(padded))
+}
 
 function readStored() {
   try {
     const saved = JSON.parse(localStorage.getItem(STORAGE_KEY))
     if (!saved?.token) return null
     // drop expired tokens (JWT payload is the middle part)
-    const payload = JSON.parse(atob(saved.token.split(".")[1]))
+    const payload = tokenPayload(saved.token)
     if (payload.exp && payload.exp * 1000 < Date.now()) return null
     return saved
   } catch {
@@ -17,8 +25,28 @@ function readStored() {
   }
 }
 
+function tokenExpiry(token) {
+  try {
+    const payload = tokenPayload(token)
+    return Number(payload.exp || 0) * 1000
+  } catch {
+    return 0
+  }
+}
+
 export function AuthProvider({ children }) {
   const [auth, setAuth] = useState(readStored)
+
+  useEffect(() => {
+    if (!auth?.token) return undefined
+    const expiresAt = tokenExpiry(auth.token)
+    const remaining = expiresAt - Date.now()
+    const timer = window.setTimeout(() => {
+      setAuth(null)
+      try { localStorage.removeItem(STORAGE_KEY) } catch { /* Authentication still clears in memory. */ }
+    }, Math.max(0, remaining))
+    return () => window.clearTimeout(timer)
+  }, [auth?.token])
 
   const login = (email, token) => {
     const value = { email, token }

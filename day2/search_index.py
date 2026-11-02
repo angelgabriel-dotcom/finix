@@ -12,11 +12,17 @@ log = logging.getLogger("search")
 DB_PATH = Path(os.environ.get("FINIX_SEARCH_DB", Path(__file__).with_name("search_index.sqlite3")))
 _lock = threading.RLock()
 _db: sqlite3.Connection | None = None
+_db_pid: int | None = None
 _records: list[tuple[str, str, str, int, str, str, str]] | None = None
 
 
 def _connection() -> sqlite3.Connection:
-    global _db, _records
+    global _db, _db_pid, _records
+    process_id = os.getpid()
+    if _db is not None and _db_pid != process_id:
+        _db.close()
+        _db = None
+        _records = None
     if _db is None:
         DB_PATH.parent.mkdir(parents=True, exist_ok=True)
         _db = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -57,6 +63,7 @@ def _connection() -> sqlite3.Connection:
         _records = [tuple(row) for row in _db.execute(
             "SELECT id,title,artist,duration,image,artist_image,preview FROM tracks"
         ).fetchall()]
+        _db_pid = process_id
     return _db
 
 

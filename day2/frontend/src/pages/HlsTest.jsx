@@ -1,15 +1,20 @@
 import { useEffect, useRef, useState } from "react"
 import { API_BASE_URL } from "../api"
+import { useAuth } from "../auth_context"
 
 export default function HlsTest() {
+  const { token } = useAuth()
   const [source, setSource] = useState("")
   const [message, setMessage] = useState("Preparing the HLS test tone…")
   const audioRef = useRef(null)
 
   useEffect(() => {
+    if (!token) return undefined
     const params = new URLSearchParams({ query: "HLS playback test", track_id: "hls-demo-001" })
     let active = true
-    fetch(`${API_BASE_URL}/resolve-track?${params}`)
+    fetch(`${API_BASE_URL}/resolve-track?${params}`, {
+      headers: { Authorization: `Bearer ${token}` },
+    })
       .then(response => {
         if (!response.ok) throw new Error("Could not resolve the test stream")
         return response.json()
@@ -23,7 +28,7 @@ export default function HlsTest() {
         if (active) setMessage("Could not load the HLS test stream.")
       })
     return () => { active = false }
-  }, [])
+  }, [token])
 
   useEffect(() => {
     const audio = audioRef.current
@@ -67,7 +72,7 @@ export default function HlsTest() {
       <h1>HLS playback test</h1>
       <p>This is a generated test tone for checking stream continuity. It is not a music track.</p>
       <audio ref={audioRef} controls preload="none" style={{ width: "100%" }} />
-      <p role="status">{message}</p>
+      <p role="status">{token ? message : "Sign in before running the HLS playback test."}</p>
     </main>
   )
 }

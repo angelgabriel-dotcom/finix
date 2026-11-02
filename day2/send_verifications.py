@@ -31,12 +31,16 @@ def _mail_settings():
     )
     return sender, app_password
 
-def send_verification(email):
+def generate_verification_code() -> str:
+    return f"{secrets.randbelow(900000) + 100000}"
+
+
+def send_verification(email, code: str | None = None):
     sender, app_password = _mail_settings()
     if not sender or not app_password:
         raise RuntimeError("GMAIL_SENDER / GMAIL_APP_PASSWORD not set")
 
-    code = f"{secrets.randbelow(900000) + 100000}"
+    code = code or generate_verification_code()
     message = EmailMessage()
     message["From"] = sender
     message["To"] = email

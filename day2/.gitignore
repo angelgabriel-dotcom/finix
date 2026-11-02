@@ -3,4 +3,9 @@ __pycache__/
 search_index.sqlite3
 search_index.sqlite3-shm
 search_index.sqlite3-wal
+auth.sqlite3
+auth.sqlite3-shm
+auth.sqlite3-wal
+users.json
+password_logins.txt*
 media/hls/

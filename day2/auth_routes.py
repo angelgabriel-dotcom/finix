@@ -1,23 +1,26 @@
-import os
-from datetime import datetime, timedelta
-import jwt
 import hashlib
 import hmac
-import json
 import logging
 import re
 import secrets
-import threading
 import time
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel, Field
 
-from project_env import load_project_env
-from send_verifications import send_verification
-
-load_project_env()
+from auth_store import (
+    get_password_hash,
+    migrate_plaintext_users,
+    migrate_users_json,
+    remove_pending,
+    reserve_pending,
+    user_exists,
+    verify_pending,
+)
+from rate_limit import limiter
+from security import JWT_SECRET, create_access_token
+from send_verifications import generate_verification_code, send_verification
 
 log = logging.getLogger("auth")
 router = APIRouter(tags=["auth"])
@@ -28,30 +31,23 @@ LEGACY_FILE = BASE_DIR / "password_logins.txt"
 
 PBKDF2_ITERATIONS = 200_000
 MIN_PASSWORD_LENGTH = 6
+MAX_PASSWORD_LENGTH = 1024
 CODE_TTL_SECONDS = 600
 MAX_CODE_ATTEMPTS = 5
-JWT_SECRET = os.environ.get("JWT_SECRET", "").strip()
-if not JWT_SECRET:
-    raise RuntimeError("Set JWT_SECRET in the environment or project .env before starting the API")
-JWT_ALGORITHM = "HS256"
-JWT_EXPIRE_HOURS = 24 * 7
-EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
-
-_lock = threading.Lock()
-_pending: dict[str, dict] = {}  # email -> {"code", "hash", "expires", "attempts"}
+EMAIL_RE = re.compile(r"^[^@\s]{1,64}@[^@\s]{1,190}\.[^@\s]{1,63}$")
+CODE_RE = re.compile(r"^\d{6}$")
 
 
 class Credentials(BaseModel):
-    email: str
-    password: str
+    email: str = Field(max_length=320)
+    password: str = Field(max_length=MAX_PASSWORD_LENGTH)
 
 
 class VerifyBody(BaseModel):
-    email: str
-    code: str
+    email: str = Field(max_length=320)
+    code: str = Field(max_length=20)
 
 
-# ---------- hashing ----------
 def hash_password(password: str, salt_hex: str | None = None) -> str:
     salt = bytes.fromhex(salt_hex) if salt_hex else secrets.token_bytes(16)
     digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, PBKDF2_ITERATIONS)
@@ -71,123 +67,130 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
-# ---------- storage ----------
-def _load_users() -> dict:
-    if not USERS_FILE.exists():
-        return {}
-    try:
-        return json.loads(USERS_FILE.read_text())
-    except json.JSONDecodeError:
-        log.error("users.json is corrupted")
-        return {}
+DUMMY_PASSWORD_HASH = hash_password("finix-invalid-password-placeholder")
 
 
-def _save_users(users: dict) -> None:
-    tmp = USERS_FILE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(users, indent=2))
-    tmp.replace(USERS_FILE)  # atomic write
+def verification_digest(email: str, code: str) -> str:
+    return hmac.new(
+        JWT_SECRET.encode("utf-8"),
+        f"{email}\0{code}".encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
-def _add_user(email: str, password_hash: str) -> None:
-    with _lock:
-        users = _load_users()
-        users[email] = password_hash
-        _save_users(users)
+def client_address(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
 
-def migrate_legacy_users() -> None:
-    """Hash accounts from the old plaintext password_logins.txt, then retire it."""
-    if not LEGACY_FILE.exists():
-        return
-    migrated = 0
-    with _lock:
-        users = _load_users()
-        for line in LEGACY_FILE.read_text().splitlines():
-            m = re.match(r"username:(.+?)\s*\|\s*password:(.+)$", line.strip())
-            if m:
-                email, password = m.group(1).strip().lower(), m.group(2).strip()
-                if email not in users:
-                    users[email] = hash_password(password)
-                    migrated += 1
-        _save_users(users)
-    LEGACY_FILE.rename(LEGACY_FILE.with_suffix(".txt.bak"))
-    log.warning("Migrated %d legacy users. Delete password_logins.txt.bak (plaintext).", migrated)
+def enforce_limit(key: str, limit: int, window_seconds: int) -> None:
+    retry_after = limiter.consume(key, limit, window_seconds)
+    if retry_after is not None:
+        raise HTTPException(
+            status_code=429,
+            detail="Too many requests. Please try again shortly.",
+            headers={"Retry-After": str(retry_after)},
+        )
 
 
-# ---------- routes ----------
 @router.post("/register")
-def register(body: Credentials):
+def register(body: Credentials, request: Request):
     email = body.email.strip().lower()
-    if not EMAIL_RE.match(email):
+    address = client_address(request)
+    enforce_limit(f"register:ip:{address}", 5, 15 * 60)
+    enforce_limit(f"register:email:{email}", 3, 15 * 60)
+
+    if not EMAIL_RE.fullmatch(email):
         raise HTTPException(status_code=400, detail="Enter a valid email")
     if len(body.password) < MIN_PASSWORD_LENGTH:
-        raise HTTPException(status_code=400, detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters")
-    with _lock:
-        if email in _load_users():
-            raise HTTPException(status_code=409, detail="Email already registered")
+        raise HTTPException(
+            status_code=400,
+            detail=f"Password must be at least {MIN_PASSWORD_LENGTH} characters",
+        )
+    if len(body.password) > MAX_PASSWORD_LENGTH:
+        raise HTTPException(status_code=400, detail="Password is too long")
+    if user_exists(email):
+        raise HTTPException(status_code=409, detail="Email already registered")
 
-    password_hash = hash_password(body.password)
+    code = generate_verification_code()
+    code_hash = verification_digest(email, code)
+    reservation = reserve_pending(
+        email,
+        hash_password(body.password),
+        code_hash,
+        int(time.time()) + CODE_TTL_SECONDS,
+    )
+    if reservation.status == "user_exists":
+        raise HTTPException(status_code=409, detail="Email already registered")
+    if reservation.status == "too_soon":
+        raise HTTPException(
+            status_code=429,
+            detail="A verification code was already sent. Please wait before requesting another.",
+            headers={"Retry-After": str(max(1, reservation.retry_after))},
+        )
+
     try:
-        code = send_verification(email)
+        send_verification(email, code)
     except Exception as exc:
+        remove_pending(email, code_hash)
         log.exception("Could not send verification email")
         raise HTTPException(
             status_code=503,
-            detail="Could not send a verification email. Check the mail server configuration and try again.",
+            detail="Could not send a verification email. Check the mail configuration and try again.",
         ) from exc
 
-    with _lock:
-        # A concurrent registration may have completed while SMTP was sending.
-        if email in _load_users():
-            raise HTTPException(status_code=409, detail="Email already registered")
-        _pending[email] = {
-            "code": code,
-            "hash": password_hash,
-            "expires": time.time() + CODE_TTL_SECONDS,
-            "attempts": 0,
-        }
     return {"status": "verification_sent", "message": f"Code sent to {email}"}
 
 
 @router.post("/verify")
-def verify(body: VerifyBody):
+def verify(body: VerifyBody, request: Request):
     email = body.email.strip().lower()
-    with _lock:
-        entry = _pending.get(email)
-        if not entry or time.time() > entry["expires"]:
-            _pending.pop(email, None)
-            raise HTTPException(status_code=400, detail="Code expired. Register again")
+    code = body.code.strip()
+    address = client_address(request)
+    enforce_limit(f"verify:ip:{address}", 20, 15 * 60)
+    enforce_limit(f"verify:email:{email}", 8, 15 * 60)
 
-        entry["attempts"] += 1
-        if entry["attempts"] > MAX_CODE_ATTEMPTS:
-            _pending.pop(email, None)
-            raise HTTPException(status_code=429, detail="Too many attempts. Register again")
+    if not EMAIL_RE.fullmatch(email) or not CODE_RE.fullmatch(code):
+        raise HTTPException(status_code=400, detail="Enter the six-digit verification code")
 
-        if not hmac.compare_digest(body.code.strip(), entry["code"]):
-            raise HTTPException(status_code=400, detail="Wrong code. Try again")
-
-        users = _load_users()
-        if email in users:
-            _pending.pop(email, None)
-            raise HTTPException(status_code=409, detail="Email already registered")
-        users[email] = entry["hash"]
-        _save_users(users)
-        _pending.pop(email, None)
+    result = verify_pending(
+        email,
+        verification_digest(email, code),
+        max_attempts=MAX_CODE_ATTEMPTS,
+    )
+    if result.status == "expired":
+        raise HTTPException(status_code=400, detail="Code expired. Register again")
+    if result.status == "too_many":
+        raise HTTPException(status_code=429, detail="Too many attempts. Register again")
+    if result.status == "wrong":
+        raise HTTPException(
+            status_code=400,
+            detail=f"Wrong code. {result.attempts_left} attempt(s) remaining",
+        )
+    if result.status == "user_exists":
+        raise HTTPException(status_code=409, detail="Email already registered")
     return {"status": "registered", "message": "Account created"}
 
 
 @router.post("/login")
-def login(body: Credentials):
+def login(body: Credentials, request: Request):
     email = body.email.strip().lower()
-    stored = _load_users().get(email)
+    address = client_address(request)
+    enforce_limit(f"login:ip:{address}", 20, 10 * 60)
+    enforce_limit(f"login:email:{email}", 10, 10 * 60)
+
+    if len(body.password) > MAX_PASSWORD_LENGTH or len(email) > 320:
+        raise HTTPException(status_code=401, detail="Invalid email or password")
+    stored = get_password_hash(email)
+    password_valid = verify_password(body.password, stored or DUMMY_PASSWORD_HASH)
     # Same response for unknown email and wrong password (no account enumeration).
-    if stored and verify_password(body.password, stored):
-        token = jwt.encode(
-            {"sub": email, "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRE_HOURS)},
-            JWT_SECRET,
-            algorithm=JWT_ALGORITHM,
-        )
-        return {"status": "ok", "message": "Login successful", "token": token}
+    if stored and password_valid:
+        return {
+            "status": "ok",
+            "message": "Login successful",
+            "token": create_access_token(email),
+        }
     raise HTTPException(status_code=401, detail="Invalid email or password")
 
-migrate_legacy_users()
+
+migrate_users_json(USERS_FILE)
+migrate_plaintext_users(LEGACY_FILE, hash_password)
