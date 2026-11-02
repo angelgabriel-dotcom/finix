@@ -1,6 +1,14 @@
 app = "finix-player"
 primary_region = "jnb"
 
+[env]
+  FINIX_AUTH_DB = "/data/auth.sqlite3"
+  FINIX_SEARCH_DB = "/data/search_index.sqlite3"
+
+[mounts]
+  source = "finix_data"
+  destination = "/data"
+
 [http_service]
   internal_port = 8080
   force_https = true
