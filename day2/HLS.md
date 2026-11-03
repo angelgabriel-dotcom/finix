@@ -2,7 +2,17 @@
 
 For a fresh checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET`. Generate one with `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`. Leave the R2 variables empty for local HLS playback.
 
-The player uses pre-packaged, authorized audio assets as HLS VOD. Catalog tracks without a package fall back to a clearly labeled Deezer preview when one is available. The experimental YouTube-derived progressive path is disabled by default and is never copied into the HLS package or uploaded to R2.
+The player uses pre-packaged, authorized audio assets as HLS VOD. Catalog tracks without a package can use an official YouTube embed for full playback, then fall back to a clearly labeled Deezer preview when embedding is unavailable. YouTube streams directly to its own visible player; Finix does not download, convert, proxy, or upload that media. The experimental YouTube-derived progressive path remains disabled by default.
+
+## Official full-song embeds
+
+Enable YouTube Data API v3 in a Google Cloud project, create an API key restricted to that API, and set it as `YOUTUBE_DATA_API_KEY`. For Fly.io, store it as a secret rather than committing it:
+
+```sh
+flyctl secrets set YOUTUBE_DATA_API_KEY=<your-key> -a finix-player
+```
+
+YouTube search consumes API quota, so successful track-to-video matches are cached in the persistent Finix search database for 30 days. Missing matches are cached for six hours. The visible YouTube player, branding, ads, regional restrictions, and mobile tap-to-play behavior remain controlled by YouTube.
 
 ## Package an authorized master
 
@@ -34,7 +44,7 @@ The package version is part of every URL, so manifests, init segments, and media
 
 ## Playback and prefetch
 
-The player asks `/resolve-track` with a catalog track ID. If a packaged asset exists, the API returns its HLS manifest; otherwise it returns a Deezer preview when available. Hls.js plays manifests in browsers using Media Source Extensions, with native HLS as the browser fallback.
+The player asks `/resolve-track` with a catalog track ID. If a packaged asset exists, the API returns its HLS manifest. Otherwise it looks up an embeddable full song through the official YouTube Data API and returns a YouTube player source. A Deezer preview is the final fallback. Hls.js plays manifests in browsers using Media Source Extensions, with native HLS as the browser fallback.
 
 After starting a track from an artist list, the client resolves only the next displayed track. For an HLS result it fetches the manifest, init segment, and first media segment into the browser cache. It does not download the rest of the song. The cache is capped at three source records per artist page. A future playlist queue should replace the displayed-list heuristic when queue controls are added.
 

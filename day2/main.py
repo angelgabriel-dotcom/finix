@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import logging
 import os
@@ -28,7 +29,15 @@ load_project_env()
 
 from auth_routes import router as auth_router
 from rate_limit import limiter
-from search_index import artist_catalog_tracks, catalog_track_by_id, catalog_tracks, search_catalog, upsert_tracks
+from search_index import (
+    artist_catalog_tracks,
+    cache_youtube_match,
+    catalog_track_by_id,
+    catalog_tracks,
+    search_catalog,
+    upsert_tracks,
+    youtube_match,
+)
 from security import create_stream_ticket, decode_access_token, decode_stream_ticket
 
 log = logging.getLogger("finix.api")
@@ -58,6 +67,11 @@ _stream_url_cache_lock = threading.Lock()
 _STREAM_URL_TTL = 240
 HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", Path(__file__).with_name("media") / "hls")).expanduser()
 HLS_PUBLIC_BASE_URL = os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").rstrip("/")
+YOUTUBE_DATA_API_KEY = (
+    os.environ.get("YOUTUBE_DATA_API_KEY") or os.environ.get("YOUTUBE_API_KEY") or ""
+).strip()
+_YOUTUBE_MATCH_TTL = 30 * 24 * 60 * 60
+_YOUTUBE_NEGATIVE_MATCH_TTL = 6 * 60 * 60
 YOUTUBE_FALLBACK_ENABLED = os.environ.get("FINIX_ENABLE_YOUTUBE_FALLBACK", "").strip().lower() in {
     "1", "true", "yes", "on",
 }
@@ -174,6 +188,156 @@ def _preview_source(track: dict | None) -> dict | None:
         "type": "preview",
         "url": preview_url,
     }
+
+
+def _youtube_duration_seconds(value: str) -> int:
+    """Convert the subset of ISO-8601 durations returned by YouTube to seconds."""
+    match = re.fullmatch(
+        r"P(?:(?P<days>\d+)D)?T(?:(?P<hours>\d+)H)?(?:(?P<minutes>\d+)M)?(?:(?P<seconds>\d+)S)?",
+        str(value or ""),
+    )
+    if not match:
+        return 0
+    parts = {name: int(number or 0) for name, number in match.groupdict().items()}
+    return parts["days"] * 86_400 + parts["hours"] * 3_600 + parts["minutes"] * 60 + parts["seconds"]
+
+
+def _youtube_embed_payload(
+    video_id: str,
+    title: str,
+    duration: int,
+    track_id: str,
+) -> dict | None:
+    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+        return None
+    return {
+        "id": track_id or video_id,
+        "video_id": video_id,
+        "title": title,
+        "duration": max(0, int(duration or 0)),
+        "type": "youtube",
+        "provider": "youtube",
+        "url": f"https://www.youtube.com/embed/{video_id}",
+    }
+
+
+def _select_youtube_match(items: list[dict], term: str, duration: float) -> dict | None:
+    ignored = {
+        "official", "video", "audio", "music", "lyrics", "lyric", "visualizer",
+        "hd", "4k", "hq", "vevo", "topic",
+    }
+    target_words = set(re.findall(r"[a-z0-9]+", term.casefold())) - ignored
+    candidates = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        video_id = str(item.get("id") or "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+            continue
+        status = item.get("status") if isinstance(item.get("status"), dict) else {}
+        if status.get("embeddable") is False or status.get("privacyStatus") not in {None, "public"}:
+            continue
+        snippet = item.get("snippet") if isinstance(item.get("snippet"), dict) else {}
+        title = html.unescape(str(snippet.get("title") or "")).strip()
+        channel = html.unescape(str(snippet.get("channelTitle") or "")).strip()
+        result_duration = _youtube_duration_seconds(
+            (item.get("contentDetails") or {}).get("duration", "")
+            if isinstance(item.get("contentDetails"), dict) else ""
+        )
+        if duration > 0 and result_duration > 0 and not duration * 0.75 <= result_duration <= duration * 1.25:
+            continue
+
+        candidate_words = set(re.findall(r"[a-z0-9]+", f"{title} {channel}".casefold())) - ignored
+        coverage = len(target_words & candidate_words) / max(len(target_words), 1)
+        sequence = SequenceMatcher(None, term.casefold(), title.casefold()).ratio()
+        if target_words and coverage < 0.45 and sequence < 0.5:
+            continue
+        duration_score = 0.0
+        if duration > 0 and result_duration > 0:
+            duration_score = max(0.0, 1 - abs(result_duration - duration) / duration)
+        official_bonus = 0.2 if any(
+            marker in f"{title} {channel}".casefold()
+            for marker in ("official", "vevo", " - topic")
+        ) else 0.0
+        candidates.append((coverage * 5 + sequence * 2 + duration_score * 2 + official_bonus, {
+            "id": video_id,
+            "title": title,
+            "duration": result_duration,
+        }))
+    return max(candidates, key=lambda candidate: candidate[0], default=(0, None))[1]
+
+
+async def _youtube_embed_source(term: str, track_id: str, duration: float) -> dict | None:
+    normalized_term = " ".join(term.casefold().split())
+    cache_key = f"track:{track_id}" if track_id else f"query:{normalized_term[:220]}"
+    cached = youtube_match(cache_key)
+    stale_source = None
+    if cached:
+        age = max(0, int(time.time()) - int(cached.get("updated_at") or 0))
+        video_id = str(cached.get("video_id") or "")
+        if video_id:
+            stale_source = _youtube_embed_payload(
+                video_id,
+                str(cached.get("title") or ""),
+                int(cached.get("duration") or 0),
+                track_id,
+            )
+            if stale_source and age <= _YOUTUBE_MATCH_TTL:
+                return stale_source
+        elif age <= _YOUTUBE_NEGATIVE_MATCH_TTL:
+            return None
+
+    if not YOUTUBE_DATA_API_KEY:
+        return stale_source
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=3.0)) as client:
+            response = await client.get(
+                "https://www.googleapis.com/youtube/v3/search",
+                params={
+                    "part": "snippet",
+                    "q": f"{term} official audio",
+                    "type": "video",
+                    "videoCategoryId": "10",
+                    "videoEmbeddable": "true",
+                    "videoSyndicated": "true",
+                    "maxResults": 5,
+                    "key": YOUTUBE_DATA_API_KEY,
+                },
+            )
+            response.raise_for_status()
+            search_payload = response.json()
+            search_items = search_payload.get("items", []) if isinstance(search_payload, dict) else []
+            video_ids = [
+                str((item.get("id") or {}).get("videoId") or "")
+                for item in search_items if isinstance(item, dict) and isinstance(item.get("id"), dict)
+            ]
+            video_ids = [video_id for video_id in video_ids if re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id)]
+            if not video_ids:
+                cache_youtube_match(cache_key)
+                return None
+
+            response = await client.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={
+                    "part": "contentDetails,snippet,status",
+                    "id": ",".join(video_ids),
+                    "key": YOUTUBE_DATA_API_KEY,
+                },
+            )
+            response.raise_for_status()
+            details_payload = response.json()
+            details = details_payload.get("items", []) if isinstance(details_payload, dict) else []
+    except (httpx.HTTPError, ValueError, TypeError) as exc:
+        log.warning("Official YouTube embed lookup failed: %s", type(exc).__name__)
+        return stale_source
+
+    match = _select_youtube_match(details, term, duration)
+    if not match:
+        cache_youtube_match(cache_key)
+        return None
+    cache_youtube_match(cache_key, match["id"], match["title"], match["duration"])
+    return _youtube_embed_payload(match["id"], match["title"], match["duration"], track_id)
 
 
 async def _deezer_preview_source(term: str, track_id: str, duration: float) -> dict | None:
@@ -366,9 +530,10 @@ async def resolve_track(
     query: str = Query(min_length=2, max_length=200),
     track_id: str = Query(default="", max_length=80),
     duration: float = Query(default=0, ge=0, le=86_400),
+    preview_only: bool = Query(default=False),
     current_user: str = Depends(get_current_user),
 ):
-    """Prefer licensed HLS, then a labeled Deezer preview."""
+    """Prefer licensed HLS, then an official YouTube embed, then a labeled preview."""
     _enforce_rate_limit(request, "resolve-track", 40, 60, current_user)
     term = query.strip()
     if len(term) < 2:
@@ -396,15 +561,23 @@ async def resolve_track(
                 media_url = f"{str(request.base_url).rstrip('/')}{local_url}" if request else local_url
                 return {"id": track_id, "type": "hls", "url": media_url}
         except (OSError, ValueError, json.JSONDecodeError):
-            # No complete package means preview playback remains available.
+            # No complete package means provider-backed playback remains available.
             pass
+
+    if not preview_only:
+        youtube_source = await _youtube_embed_source(term, track_id, duration)
+        if youtube_source:
+            return youtube_source
 
     preview_source = await _deezer_preview_source(term, track_id, duration)
     if preview_source:
         return preview_source
 
+    if preview_only:
+        raise HTTPException(status_code=404, detail="No preview is available")
+
     if not YOUTUBE_FALLBACK_ENABLED:
-        raise HTTPException(status_code=404, detail="No licensed full track or preview is available")
+        raise HTTPException(status_code=404, detail="No embeddable full track or preview is available")
 
     def search_and_resolve():
         opts = {

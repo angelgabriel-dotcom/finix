@@ -4,13 +4,19 @@ import { useAuth } from "../auth_context"
 import { extractArtistAndTitle } from "../utils"
 import { API_BASE_URL } from "../api"
 import FullScreenLyrics from "./fullscreenlyrics"
+import YouTubeEmbedPlayer from "./youtube_embed_player"
 import "./bottom_player.css"
+
+function youtubeVideoId(url) {
+  return String(url || "").match(/\/embed\/([A-Za-z0-9_-]{11})(?:[?/#]|$)/)?.[1] || ""
+}
 
 export default function BottomPlayer() {
   const { token } = useAuth()
   const { currentArtist, audioUrl, audioSourceType, currentSongTitle, playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef, playbackQueue, setQueueIndex, queueIndex, setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
   const fullAudioRef = useRef(null)
   const lastTrackKeyRef = useRef("")
+  const youtubeFallbackRef = useRef("")
   const [readyUrl, setReadyUrl] = useState("")
   const [syncedLyrics, setSyncedLyrics] = useState([])
   const [lyrics, setLyrics] = useState("")
@@ -22,6 +28,8 @@ export default function BottomPlayer() {
   const isLoading = !playbackError && (!audioUrl || readyUrl !== audioUrl)
   const hasEnded = Boolean(audioUrl) && endedUrl === audioUrl
   const isPreview = audioSourceType === "preview"
+  const isYouTube = audioSourceType === "youtube"
+  const youtubeId = isYouTube ? youtubeVideoId(audioUrl) : ""
 
   const handleTrackEnded = async () => {
     playbackRef.current.time = 0
@@ -34,6 +42,10 @@ export default function BottomPlayer() {
     if (!nextTrack || !currentArtist?.name) {
       if (isPreview) {
         setPlaybackNotice("Preview finished")
+        return
+      }
+      if (isYouTube) {
+        setPlaybackNotice("Full song finished")
         return
       }
       const audio = fullAudioRef.current
@@ -70,6 +82,41 @@ export default function BottomPlayer() {
     } catch {
       setPlaybackNotice("")
       setPlaybackError("Could not find the next track. Please choose another song.")
+    }
+  }
+
+  const fallBackFromYouTube = async () => {
+    if (!audioUrl || youtubeFallbackRef.current === audioUrl) return
+    youtubeFallbackRef.current = audioUrl
+    if (!token) {
+      setPlaybackError("Your session ended. Sign in again to continue playing.")
+      return
+    }
+
+    const queuedTrack = playbackQueue[queueIndex]
+    setPlaybackError("")
+    setPlaybackNotice("YouTube can’t play this video here. Loading its preview…")
+    setAudioUrl("")
+    try {
+      const params = new URLSearchParams({
+        query: `${currentArtist?.name || ""} ${currentSongTitle || ""}`.trim(),
+        preview_only: "true",
+      })
+      if (queuedTrack?.id) params.set("track_id", String(queuedTrack.id))
+      if (Number(queuedTrack?.duration) > 0) params.set("duration", String(queuedTrack.duration))
+      const response = await fetch(`${API_BASE_URL}/resolve-track?${params}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      })
+      if (!response.ok) throw new Error("Preview lookup failed")
+      const source = await response.json()
+      if (!source.url || !source.type || source.type === "youtube") throw new Error("No fallback source")
+      setAudioUrl(source.url, source.type)
+      setPlaybackNotice("")
+    } catch {
+      setPlaybackNotice("")
+      setPlaybackError("This YouTube video can’t play here, and no preview is available.")
+    } finally {
+      youtubeFallbackRef.current = ""
     }
   }
 
@@ -121,6 +168,7 @@ export default function BottomPlayer() {
     setCurrentTime(0)
     setEndedUrl("")
     setReadyUrl("")
+    youtubeFallbackRef.current = ""
     playbackRef.current.time = 0
     playbackRef.current.playing = false
   }, [trackKey, playbackRef])
@@ -186,10 +234,10 @@ export default function BottomPlayer() {
           {currentArtist?.image && <img src={currentArtist.image} alt="" />}
           <div className="player-track-copy">
             <strong title={currentSongTitle}>{currentSongTitle || "Unknown track"}</strong>
-            <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? (isPreview ? "Preview finished" : "Finished") : isPreview ? `30-second preview · ${currentArtist?.name || ""}` : currentArtist?.name)}</span>
+            <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? (isPreview ? "Preview finished" : "Finished") : isPreview ? `30-second preview · ${currentArtist?.name || ""}` : isYouTube ? `Full song via YouTube · ${currentArtist?.name || ""}` : currentArtist?.name)}</span>
           </div>
         </div>
-        {audioUrl && <audio ref={fullAudioRef} className="player-audio" controls autoPlay preload="auto" src={audioSourceType === "hls" ? undefined : audioUrl}
+        {audioUrl && !isYouTube && <audio ref={fullAudioRef} className="player-audio" controls autoPlay preload="auto" src={audioSourceType === "hls" ? undefined : audioUrl}
           onLoadedMetadata={event => { event.currentTarget.currentTime = 0 }}
           onCanPlay={() => {
             setReadyUrl(audioUrl)
@@ -210,11 +258,42 @@ export default function BottomPlayer() {
           onPlay={() => { playbackRef.current.playing = true; setEndedUrl(""); setPlaybackNotice("") }}
           onPause={() => { playbackRef.current.playing = false }}
           onError={() => setPlaybackError("Audio couldn’t load. Please try another track.")} />}
+        {audioUrl && isYouTube && youtubeId && <a className="youtube-source-link" href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">Full song on YouTube ↗</a>}
         <div className="player-actions">
           <button className={`lyrics-toggle ${showLyrics ? "active" : ""}`} onClick={() => setShowLyrics(value => !value)} aria-expanded={showLyrics} aria-label={showLyrics ? "Hide lyrics" : "Show lyrics"}>♫ <span>Lyrics</span></button>
           <button className="lyrics-fullscreen" onClick={() => setFullScreenOpen(true)} aria-label="Open fullscreen lyrics">⛶</button>
         </div>
       </div>
+      {audioUrl && isYouTube && youtubeId && <section className="youtube-player-panel" aria-label="YouTube full-song player">
+        <header><span>FULL SONG · YOUTUBE</span><a href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">OPEN ↗</a></header>
+        <div className="youtube-player-frame">
+          <YouTubeEmbedPlayer
+            key={audioUrl}
+            videoId={youtubeId}
+            onReady={() => {
+              setReadyUrl(audioUrl)
+              setPlaybackError("")
+              setPlaybackNotice("Full song ready — tap YouTube play if it doesn’t start")
+            }}
+            onPlaying={() => {
+              playbackRef.current.playing = true
+              setEndedUrl("")
+              setPlaybackNotice("")
+            }}
+            onPause={buffering => {
+              playbackRef.current.playing = false
+              if (buffering) setPlaybackNotice("Buffering full song…")
+              else setPlaybackNotice("")
+            }}
+            onTimeUpdate={time => {
+              setCurrentTime(time)
+              playbackRef.current.time = time
+            }}
+            onEnded={handleTrackEnded}
+            onError={fallBackFromYouTube}
+          />
+        </div>
+      </section>}
       <FullScreenLyrics isOpen={fullScreenOpen} onClose={() => setFullScreenOpen(false)} currentArtist={currentArtist}
         currentSongTitle={currentSongTitle} lyrics={lyrics} syncedLyrics={syncedLyrics} activeLine={activeLine} />
     </>

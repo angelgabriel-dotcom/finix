@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from rapidfuzz import fuzz, process
@@ -41,6 +42,13 @@ def _connection() -> sqlite3.Connection:
                 preview TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist COLLATE NOCASE);
+            CREATE TABLE IF NOT EXISTS youtube_matches (
+                cache_key TEXT PRIMARY KEY,
+                video_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                duration INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            );
             CREATE VIRTUAL TABLE IF NOT EXISTS tracks_fts USING fts5(
                 title, artist, content='tracks', content_rowid='rowid',
                 tokenize='unicode61 remove_diacritics 2', prefix='2 3'
@@ -197,6 +205,52 @@ def catalog_track_by_id(track_id: str) -> dict | None:
         "image": row["image"], "preview": row["preview"],
         "artist": {"name": row["artist"], "image": row["artist_image"]},
     }
+
+
+def youtube_match(cache_key: str) -> dict | None:
+    """Return a cached official YouTube embed match, including negative matches."""
+    key = cache_key.strip()
+    if not key:
+        return None
+    with _lock:
+        row = _connection().execute(
+            """SELECT video_id,title,duration,updated_at
+               FROM youtube_matches WHERE cache_key = ?""",
+            (key,),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "video_id": row["video_id"],
+        "title": row["title"],
+        "duration": row["duration"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def cache_youtube_match(
+    cache_key: str,
+    video_id: str = "",
+    title: str = "",
+    duration: int = 0,
+) -> None:
+    """Persist a YouTube video match so Data API search quota is not repeatedly spent."""
+    key = cache_key.strip()
+    if not key:
+        return
+    with _lock:
+        db = _connection()
+        db.execute(
+            """INSERT INTO youtube_matches(cache_key,video_id,title,duration,updated_at)
+               VALUES(?,?,?,?,?)
+               ON CONFLICT(cache_key) DO UPDATE SET
+                   video_id=excluded.video_id,
+                   title=excluded.title,
+                   duration=excluded.duration,
+                   updated_at=excluded.updated_at""",
+            (key, video_id.strip(), title.strip(), max(0, int(duration)), int(time.time())),
+        )
+        db.commit()
 
 
 def catalog_tracks(limit: int = 100) -> list[dict]:
