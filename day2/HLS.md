@@ -2,7 +2,7 @@
 
 For a fresh checkout, copy `.env.example` to `.env` and set a private `JWT_SECRET`. Generate one with `python3 -c 'import secrets; print(secrets.token_urlsafe(48))'`. Leave the R2 variables empty for local HLS playback.
 
-The player can use pre-packaged, authorized audio assets as HLS VOD. The existing YouTube-derived source stays on its progressive byte-range path; it is never copied into the HLS package or uploaded to R2.
+The player uses pre-packaged, authorized audio assets as HLS VOD. Catalog tracks without a package fall back to a clearly labeled Deezer preview when one is available. The experimental YouTube-derived progressive path is disabled by default and is never copied into the HLS package or uploaded to R2.
 
 ## Package an authorized master
 
@@ -34,7 +34,7 @@ The package version is part of every URL, so manifests, init segments, and media
 
 ## Playback and prefetch
 
-The player asks `/resolve-track` with a catalog track ID. If a packaged asset exists, the API returns its HLS manifest; otherwise the existing progressive source is returned. Hls.js plays the manifest in browsers using Media Source Extensions, with native HLS as the fallback.
+The player asks `/resolve-track` with a catalog track ID. If a packaged asset exists, the API returns its HLS manifest; otherwise it returns a Deezer preview when available. Hls.js plays manifests in browsers using Media Source Extensions, with native HLS as the browser fallback.
 
 After starting a track from an artist list, the client resolves only the next displayed track. For an HLS result it fetches the manifest, init segment, and first media segment into the browser cache. It does not download the rest of the song. The cache is capped at three source records per artist page. A future playlist queue should replace the displayed-list heuristic when queue controls are added.
 

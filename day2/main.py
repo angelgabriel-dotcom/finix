@@ -9,7 +9,7 @@ import threading
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlparse
 
 import httpx
 import jwt
@@ -28,7 +28,7 @@ load_project_env()
 
 from auth_routes import router as auth_router
 from rate_limit import limiter
-from search_index import artist_catalog_tracks, catalog_tracks, search_catalog, upsert_tracks
+from search_index import artist_catalog_tracks, catalog_track_by_id, catalog_tracks, search_catalog, upsert_tracks
 from security import create_stream_ticket, decode_access_token, decode_stream_ticket
 
 log = logging.getLogger("finix.api")
@@ -58,6 +58,9 @@ _stream_url_cache_lock = threading.Lock()
 _STREAM_URL_TTL = 240
 HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", Path(__file__).with_name("media") / "hls")).expanduser()
 HLS_PUBLIC_BASE_URL = os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").rstrip("/")
+YOUTUBE_FALLBACK_ENABLED = os.environ.get("FINIX_ENABLE_YOUTUBE_FALLBACK", "").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 
 
 def get_current_user(authorization: str | None = Header(default=None)) -> str:
@@ -154,6 +157,66 @@ def _audio_media_type(extension: str) -> str:
         "aac": "audio/aac",
         "wav": "audio/wav",
     }.get(extension, "application/octet-stream")
+
+
+def _preview_source(track: dict | None) -> dict | None:
+    if not track:
+        return None
+    preview_url = str(track.get("preview") or "").strip()
+    parsed = urlparse(preview_url)
+    hostname = (parsed.hostname or "").casefold()
+    if parsed.scheme != "https" or not (hostname == "dzcdn.net" or hostname.endswith(".dzcdn.net")):
+        return None
+    return {
+        "id": str(track.get("id") or ""),
+        "title": str(track.get("title") or ""),
+        "duration": min(30, int(track.get("duration") or 30)),
+        "type": "preview",
+        "url": preview_url,
+    }
+
+
+async def _deezer_preview_source(term: str, track_id: str, duration: float) -> dict | None:
+    if track_id:
+        local_source = _preview_source(catalog_track_by_id(track_id))
+        if local_source:
+            return local_source
+
+    try:
+        async with httpx.AsyncClient(timeout=httpx.Timeout(5.0, connect=2.0)) as client:
+            candidates = []
+            if track_id.isdigit():
+                response = await client.get(f"https://api.deezer.com/track/{track_id}")
+                response.raise_for_status()
+                payload = response.json()
+                if isinstance(payload, dict) and payload.get("id") and not payload.get("error"):
+                    candidates.append(payload)
+
+            if not candidates or not candidates[0].get("preview"):
+                response = await client.get(
+                    "https://api.deezer.com/search",
+                    params={"q": term, "limit": 5},
+                )
+                response.raise_for_status()
+                payload = response.json()
+                candidates = payload.get("data", []) if isinstance(payload, dict) else []
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+
+    candidates = [candidate for candidate in candidates if isinstance(candidate, dict) and candidate.get("preview")]
+    if duration > 0:
+        compatible = [
+            candidate for candidate in candidates
+            if candidate.get("duration") and duration * 0.75 <= float(candidate["duration"]) <= duration * 1.25
+        ]
+        if compatible:
+            candidates = compatible
+    if not candidates:
+        return None
+
+    track = _deezer_track(candidates[0])
+    upsert_tracks([track])
+    return _preview_source(track)
 
 
 @app.get("/search", deprecated=True)
@@ -305,7 +368,7 @@ async def resolve_track(
     duration: float = Query(default=0, ge=0, le=86_400),
     current_user: str = Depends(get_current_user),
 ):
-    """Prefer pre-packaged HLS for authorized assets, then use progressive fallback."""
+    """Prefer licensed HLS, then a labeled Deezer preview."""
     _enforce_rate_limit(request, "resolve-track", 40, 60, current_user)
     term = query.strip()
     if len(term) < 2:
@@ -333,8 +396,15 @@ async def resolve_track(
                 media_url = f"{str(request.base_url).rstrip('/')}{local_url}" if request else local_url
                 return {"id": track_id, "type": "hls", "url": media_url}
         except (OSError, ValueError, json.JSONDecodeError):
-            # No complete local package means the progressive source remains available.
+            # No complete package means preview playback remains available.
             pass
+
+    preview_source = await _deezer_preview_source(term, track_id, duration)
+    if preview_source:
+        return preview_source
+
+    if not YOUTUBE_FALLBACK_ENABLED:
+        raise HTTPException(status_code=404, detail="No licensed full track or preview is available")
 
     def search_and_resolve():
         opts = {

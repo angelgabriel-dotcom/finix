@@ -21,6 +21,7 @@ export default function BottomPlayer() {
   const trackKey = `${currentArtist?.name || ""}:${currentSongTitle || ""}`
   const isLoading = !playbackError && (!audioUrl || readyUrl !== audioUrl)
   const hasEnded = Boolean(audioUrl) && endedUrl === audioUrl
+  const isPreview = audioSourceType === "preview"
 
   const handleTrackEnded = async () => {
     playbackRef.current.time = 0
@@ -31,6 +32,10 @@ export default function BottomPlayer() {
     const nextIndex = playbackQueue.length ? (queueIndex + 1 + playbackQueue.length) % playbackQueue.length : -1
     const nextTrack = playbackQueue[nextIndex]
     if (!nextTrack || !currentArtist?.name) {
+      if (isPreview) {
+        setPlaybackNotice("Preview finished")
+        return
+      }
       const audio = fullAudioRef.current
       if (audio && audioUrl) {
         audio.currentTime = 0
@@ -181,7 +186,7 @@ export default function BottomPlayer() {
           {currentArtist?.image && <img src={currentArtist.image} alt="" />}
           <div className="player-track-copy">
             <strong title={currentSongTitle}>{currentSongTitle || "Unknown track"}</strong>
-            <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? "Finished" : currentArtist?.name)}</span>
+            <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? (isPreview ? "Preview finished" : "Finished") : isPreview ? `30-second preview · ${currentArtist?.name || ""}` : currentArtist?.name)}</span>
           </div>
         </div>
         {audioUrl && <audio ref={fullAudioRef} className="player-audio" controls autoPlay preload="auto" src={audioSourceType === "hls" ? undefined : audioUrl}
@@ -189,14 +194,20 @@ export default function BottomPlayer() {
           onCanPlay={() => {
             setReadyUrl(audioUrl)
             setPlaybackError("")
-            if (fullAudioRef.current?.paused) fullAudioRef.current.play().catch(() => setPlaybackError("Audio couldn’t start. Please try again."))
+            if (fullAudioRef.current?.paused) fullAudioRef.current.play().catch(error => {
+              if (error?.name === "NotAllowedError") {
+                setPlaybackNotice(isPreview ? "Preview ready — tap play" : "Ready — tap play")
+              } else {
+                setPlaybackError("Audio couldn’t start. Please try again.")
+              }
+            })
           }}
           onTimeUpdate={event => {
             setCurrentTime(event.currentTarget.currentTime)
             playbackRef.current.time = event.currentTarget.currentTime
           }}
           onEnded={handleTrackEnded}
-          onPlay={() => { playbackRef.current.playing = true; setEndedUrl("") }}
+          onPlay={() => { playbackRef.current.playing = true; setEndedUrl(""); setPlaybackNotice("") }}
           onPause={() => { playbackRef.current.playing = false }}
           onError={() => setPlaybackError("Audio couldn’t load. Please try another track.")} />}
         <div className="player-actions">

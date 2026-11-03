@@ -182,6 +182,23 @@ def catalog_size() -> int:
         return int(_connection().execute("SELECT count(*) FROM tracks").fetchone()[0])
 
 
+def catalog_track_by_id(track_id: str) -> dict | None:
+    """Return one indexed track for playback-source fallback lookup."""
+    with _lock:
+        row = _connection().execute(
+            """SELECT id,title,artist,duration,image,artist_image,preview
+               FROM tracks WHERE id = ?""",
+            (track_id.strip(),),
+        ).fetchone()
+    if not row:
+        return None
+    return {
+        "id": row["id"], "title": row["title"], "duration": row["duration"],
+        "image": row["image"], "preview": row["preview"],
+        "artist": {"name": row["artist"], "image": row["artist_image"]},
+    }
+
+
 def catalog_tracks(limit: int = 100) -> list[dict]:
     """Return saved chart tracks in the same shape used by the Discover page."""
     with _lock:
