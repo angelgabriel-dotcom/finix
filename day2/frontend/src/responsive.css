@@ -9,6 +9,13 @@ body, #root {
   overflow-x: hidden;
 }
 
+.mobile-nav-start,
+.mobile-menu-toggle,
+.mobile-sidebar-close,
+.mobile-sidebar-backdrop {
+  display: none;
+}
+
 .fullscreen-lyrics-scroll {
   outline: 0;
   overscroll-behavior: contain;
@@ -56,9 +63,116 @@ body, #root {
     display: block;
   }
 
-  .discover-sidebar,
-  .home-sidebar {
-    display: none;
+  .discover-page > .discover-sidebar,
+  .home-dashboard > .home-sidebar {
+    position: fixed;
+    z-index: 230;
+    top: 0;
+    bottom: auto;
+    left: 0;
+    width: min(84vw, 320px);
+    height: 100dvh;
+    min-height: 0;
+    display: flex;
+    overflow-x: hidden;
+    overflow-y: auto;
+    padding-top: calc(26px + env(safe-area-inset-top));
+    padding-bottom: calc(24px + env(safe-area-inset-bottom));
+    visibility: hidden;
+    pointer-events: none;
+    overscroll-behavior: contain;
+    box-shadow: 24px 0 70px rgba(0,0,0,.5);
+    transform: translateX(-104%);
+    transition: transform .24s ease, visibility 0s linear .24s;
+  }
+
+  .discover-page > .discover-sidebar.mobile-open,
+  .home-dashboard > .home-sidebar.mobile-open {
+    visibility: visible;
+    pointer-events: auto;
+    transform: translateX(0);
+    transition-delay: 0s;
+  }
+
+  .mobile-sidebar-backdrop {
+    position: fixed;
+    z-index: 220;
+    inset: 0;
+    display: block;
+    padding: 0;
+    border: 0;
+    background: rgba(0,0,0,.62);
+    backdrop-filter: blur(3px);
+    cursor: default;
+    animation: mobile-sidebar-backdrop-in .2s ease-out both;
+  }
+
+  .mobile-sidebar-close {
+    position: absolute;
+    z-index: 1;
+    top: max(18px, env(safe-area-inset-top));
+    right: 14px;
+    width: 36px;
+    height: 36px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 1px solid var(--finix-border);
+    border-radius: 50%;
+    background: var(--finix-surface-raised);
+    color: var(--finix-text-secondary);
+    cursor: pointer;
+  }
+
+  .mobile-sidebar-close:hover,
+  .mobile-sidebar-close:focus-visible {
+    border-color: rgba(197,243,106,.45);
+    color: var(--finix-accent);
+  }
+
+  .mobile-sidebar-close:focus-visible,
+  .mobile-menu-toggle:focus-visible {
+    outline: 2px solid rgba(197,243,106,.7);
+    outline-offset: 2px;
+  }
+
+  .mobile-sidebar-close svg,
+  .mobile-menu-toggle svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.7;
+    stroke-linecap: round;
+  }
+
+  .mobile-nav-start {
+    min-width: 0;
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    gap: 9px;
+  }
+
+  .mobile-menu-toggle {
+    width: 36px;
+    height: 36px;
+    flex: 0 0 36px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 1px solid var(--finix-border);
+    border-radius: 9px;
+    background: var(--finix-surface-raised);
+    color: var(--finix-text-secondary);
+    cursor: pointer;
+  }
+
+  .mobile-menu-toggle:hover,
+  .mobile-menu-toggle[aria-expanded="true"] {
+    border-color: rgba(197,243,106,.38);
+    background: rgba(197,243,106,.08);
+    color: var(--finix-accent);
   }
 
   .mobile-brand,
@@ -183,8 +297,7 @@ body, #root {
     padding-bottom: 10px;
   }
 
-  .mobile-brand,
-  .home-mobile-brand {
+  .mobile-nav-start {
     grid-column: 1;
     grid-row: 1;
     align-self: center;
@@ -429,6 +542,11 @@ body, #root {
   }
 }
 
+@keyframes mobile-sidebar-backdrop-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 @media (max-height: 600px) and (pointer: coarse) {
   .youtube-player-panel:not(.minimized) {
     width: min(280px, calc(100vw - 24px));
@@ -436,6 +554,13 @@ body, #root {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .discover-page > .discover-sidebar,
+  .home-dashboard > .home-sidebar,
+  .mobile-sidebar-backdrop {
+    animation: none;
+    transition: none;
+  }
+
   .youtube-player-panel {
     transition: none;
   }

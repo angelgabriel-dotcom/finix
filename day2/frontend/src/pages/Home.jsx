@@ -3,6 +3,8 @@ import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { useMusic } from "../music_context"
 import { API_BASE_URL } from "../api"
+import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
+import { useMobileSidebar } from "../components/use_mobile_sidebar"
 import "./Home.css"
 
 const HISTORY_KEY = "finix_recently_played"
@@ -110,6 +112,7 @@ export default function Home() {
   const [loadError, setLoadError] = useState(false)
   const [page, setPage] = useState(1)
   const searchBoxRef = useRef(null)
+  const { sidebarOpen, sidebarRef, triggerRef, openSidebar, closeSidebar } = useMobileSidebar()
   const navigate = useNavigate()
   const { email, logout } = useAuth()
   const { setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
@@ -279,7 +282,15 @@ export default function Home() {
 
   return (
     <main className="home-dashboard">
-      <aside className="home-sidebar">
+      {sidebarOpen && <MobileSidebarBackdrop onClick={closeSidebar} />}
+      <aside
+        className={`home-sidebar ${sidebarOpen ? "mobile-open" : ""}`}
+        id="home-navigation"
+        ref={sidebarRef}
+        aria-label="Finix navigation"
+        onClick={event => { if (event.target.closest("a, button")) closeSidebar() }}
+      >
+        <MobileSidebarClose onClick={closeSidebar} />
         <button className="home-brand" onClick={() => { setSearchSubmitted(false); window.scrollTo({ top: 0, behavior: "smooth" }) }}>
           <span className="home-brand-wave"><i /><i /><i /><i /></span> Finix
         </button>
@@ -310,7 +321,10 @@ export default function Home() {
 
       <section className="home-main">
         <header className="home-topbar">
-          <a className="home-mobile-brand" href="/">Finix</a>
+          <div className="mobile-nav-start">
+            <MobileSidebarToggle controls="home-navigation" expanded={sidebarOpen} onClick={openSidebar} buttonRef={triggerRef} />
+            <a className="home-mobile-brand" href="/">Finix</a>
+          </div>
           <div className="home-search-wrap" ref={searchBoxRef}>
             <label className={`home-search ${searchOpen ? "focused" : ""}`}>
               <span className="search-glass" aria-hidden="true">⌕</span>

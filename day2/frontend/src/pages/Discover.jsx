@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
+import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
+import { useMobileSidebar } from "../components/use_mobile_sidebar"
 import "./Discover.css"
 
 const categories = ["All", "Artists", "Songs", "Trending", "New voices", "Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"]
@@ -66,6 +68,7 @@ export default function Discover() {
   const [loadError, setLoadError] = useState(false)
   const [trackError, setTrackError] = useState(false)
   const searchBoxRef = useRef(null)
+  const { sidebarOpen, sidebarRef, triggerRef, openSidebar, closeSidebar } = useMobileSidebar()
   const navigate = useNavigate()
   const { isAuthenticated } = useAuth()
 
@@ -233,7 +236,15 @@ export default function Discover() {
 
   return (
     <main className="discover-page">
-      <aside className="discover-sidebar">
+      {sidebarOpen && <MobileSidebarBackdrop onClick={closeSidebar} />}
+      <aside
+        className={`discover-sidebar ${sidebarOpen ? "mobile-open" : ""}`}
+        id="discover-navigation"
+        ref={sidebarRef}
+        aria-label="Finix navigation"
+        onClick={event => { if (event.target.closest("a, button")) closeSidebar() }}
+      >
+        <MobileSidebarClose onClick={closeSidebar} />
         <button className="discover-logo" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}>
           <span className="discover-mark"><i /><i /><i /><i /></span> Finix
         </button>
@@ -265,7 +276,10 @@ export default function Discover() {
 
       <div className="discover-main">
         <header className="discover-topbar">
-          <a className="mobile-brand" href="/">Finix</a>
+          <div className="mobile-nav-start">
+            <MobileSidebarToggle controls="discover-navigation" expanded={sidebarOpen} onClick={openSidebar} buttonRef={triggerRef} />
+            <a className="mobile-brand" href="/">Finix</a>
+          </div>
           <div className="discover-search-wrap" ref={searchBoxRef}>
             <label className="discover-search">
               <span aria-hidden="true">⌕</span>
