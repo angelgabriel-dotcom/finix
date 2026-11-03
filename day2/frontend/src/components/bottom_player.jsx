@@ -8,8 +8,26 @@ import YouTubeEmbedPlayer from "./youtube_embed_player"
 import { useLyricsAutoScroll } from "./use_lyrics_auto_scroll"
 import "./bottom_player.css"
 
+const YOUTUBE_DOCK_SIZE_KEY = "finix-youtube-dock-size"
+
 function youtubeVideoId(url) {
   return String(url || "").match(/\/embed\/([A-Za-z0-9_-]{11})(?:[?/#]|$)/)?.[1] || ""
+}
+
+function ResizePlayerIcon({ minimized }) {
+  return <svg viewBox="0 0 20 20" aria-hidden="true">
+    {minimized ? <>
+      <path d="M7.5 3.5h-4v4M12.5 3.5h4v4M7.5 16.5h-4v-4M12.5 16.5h4v-4" />
+    </> : <>
+      <path d="M3.5 7.5h4v-4M16.5 7.5h-4v-4M3.5 12.5h4v4M16.5 12.5h-4v4" />
+    </>}
+  </svg>
+}
+
+function ExternalLinkIcon() {
+  return <svg viewBox="0 0 20 20" aria-hidden="true">
+    <path d="M11.5 3.5h5v5M9 11l7.2-7.2M15.5 11.5v4a1 1 0 0 1-1 1h-10a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1h4" />
+  </svg>
 }
 
 export default function BottomPlayer() {
@@ -25,15 +43,34 @@ export default function BottomPlayer() {
   const [currentTime, setCurrentTime] = useState(0)
   const [endedUrl, setEndedUrl] = useState("")
   const [fullScreenOpen, setFullScreenOpen] = useState(false)
-  const [youtubeMinimized, setYoutubeMinimized] = useState(() => window.matchMedia(
-    "(max-width: 760px), (max-height: 600px) and (pointer: coarse)"
-  ).matches)
+  const [youtubeMinimized, setYoutubeMinimized] = useState(() => {
+    try {
+      const savedSize = localStorage.getItem(YOUTUBE_DOCK_SIZE_KEY)
+      if (savedSize === "small") return true
+      if (savedSize === "large") return false
+    } catch {
+      // A browser can block storage while still allowing playback.
+    }
+    return window.matchMedia("(max-width: 760px), (max-height: 600px) and (pointer: coarse)").matches
+  })
   const trackKey = `${currentArtist?.name || ""}:${currentSongTitle || ""}`
   const isLoading = !playbackError && (!audioUrl || readyUrl !== audioUrl)
   const hasEnded = Boolean(audioUrl) && endedUrl === audioUrl
   const isPreview = audioSourceType === "preview"
   const isYouTube = audioSourceType === "youtube"
   const youtubeId = isYouTube ? youtubeVideoId(audioUrl) : ""
+
+  const toggleYoutubeSize = () => {
+    setYoutubeMinimized(value => {
+      const nextValue = !value
+      try {
+        localStorage.setItem(YOUTUBE_DOCK_SIZE_KEY, nextValue ? "small" : "large")
+      } catch {
+        // The size preference is optional.
+      }
+      return nextValue
+    })
+  }
 
   const handleTrackEnded = async () => {
     playbackRef.current.time = 0
@@ -221,7 +258,7 @@ export default function BottomPlayer() {
 
   return (
     <>
-      {showLyrics && <section className="lyrics-drawer" aria-label="Lyrics">
+      {showLyrics && <section className={`lyrics-drawer ${isYouTube ? "youtube-active" : ""} ${isYouTube && youtubeMinimized ? "youtube-minimized" : ""}`} aria-label="Lyrics">
         <header className="lyrics-drawer-header">
           <div><span>{syncedLyrics.length > 0 ? "TIME-SYNCED" : "NOW PLAYING"}</span><h2>Lyrics</h2></div>
           <button className="lyrics-close" onClick={() => setShowLyrics(false)} aria-label="Close lyrics">×</button>
@@ -250,82 +287,88 @@ export default function BottomPlayer() {
         </>}
       </section>}
 
-      <div className="bottom-player" role="region" aria-label="Music player">
-        <div className="player-track">
-          {currentArtist?.image && <img src={currentArtist.image} alt="" />}
-          <div className="player-track-copy">
-            <strong title={currentSongTitle}>{currentSongTitle || "Unknown track"}</strong>
-            <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? (isPreview ? "Preview finished" : "Finished") : isPreview ? `30-second preview · ${currentArtist?.name || ""}` : isYouTube ? `Full song via YouTube · ${currentArtist?.name || ""}` : currentArtist?.name)}</span>
+      <div className={`playback-dock ${isYouTube ? "youtube-mode" : ""}`}>
+        {audioUrl && isYouTube && youtubeId && <section className={`youtube-player-panel ${youtubeMinimized ? "minimized" : ""}`} aria-label="YouTube full-song player">
+          <header>
+            <span className="youtube-provider"><i />YouTube</span>
+            <div className="youtube-panel-actions">
+              <button
+                className="youtube-panel-icon"
+                type="button"
+                onClick={toggleYoutubeSize}
+                aria-expanded={!youtubeMinimized}
+                aria-controls="finix-youtube-player"
+                aria-label={youtubeMinimized ? "Enlarge YouTube player" : "Shrink YouTube player"}
+                title={youtubeMinimized ? "Enlarge player" : "Shrink player"}
+              ><ResizePlayerIcon minimized={youtubeMinimized} /></button>
+              <a className="youtube-panel-icon" href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer" aria-label="Open this song on YouTube" title="Open on YouTube"><ExternalLinkIcon /></a>
+            </div>
+          </header>
+          <div className="youtube-player-frame" id="finix-youtube-player">
+            <YouTubeEmbedPlayer
+              key={audioUrl}
+              videoId={youtubeId}
+              onReady={() => {
+                setReadyUrl(audioUrl)
+                setPlaybackError("")
+                setPlaybackNotice("Full song ready — tap YouTube play if it doesn’t start")
+              }}
+              onPlaying={() => {
+                playbackRef.current.playing = true
+                setEndedUrl("")
+                setPlaybackNotice("")
+              }}
+              onPause={buffering => {
+                playbackRef.current.playing = false
+                if (buffering) setPlaybackNotice("Buffering full song…")
+                else setPlaybackNotice("")
+              }}
+              onTimeUpdate={time => {
+                setCurrentTime(time)
+                playbackRef.current.time = time
+              }}
+              onEnded={handleTrackEnded}
+              onError={fallBackFromYouTube}
+            />
           </div>
-        </div>
-        {audioUrl && !isYouTube && <audio ref={fullAudioRef} className="player-audio" controls autoPlay preload="auto" src={audioSourceType === "hls" ? undefined : audioUrl}
-          onLoadedMetadata={event => { event.currentTarget.currentTime = 0 }}
-          onCanPlay={() => {
-            setReadyUrl(audioUrl)
-            setPlaybackError("")
-            if (fullAudioRef.current?.paused) fullAudioRef.current.play().catch(error => {
-              if (error?.name === "NotAllowedError") {
-                setPlaybackNotice(isPreview ? "Preview ready — tap play" : "Ready — tap play")
-              } else {
-                setPlaybackError("Audio couldn’t start. Please try again.")
-              }
-            })
-          }}
-          onTimeUpdate={event => {
-            setCurrentTime(event.currentTarget.currentTime)
-            playbackRef.current.time = event.currentTarget.currentTime
-          }}
-          onEnded={handleTrackEnded}
-          onPlay={() => { playbackRef.current.playing = true; setEndedUrl(""); setPlaybackNotice("") }}
-          onPause={() => { playbackRef.current.playing = false }}
-          onError={() => setPlaybackError("Audio couldn’t load. Please try another track.")} />}
-        {audioUrl && isYouTube && youtubeId && <a className="youtube-source-link" href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">Full song on YouTube ↗</a>}
-        <div className="player-actions">
-          <button className={`lyrics-toggle ${showLyrics ? "active" : ""}`} onClick={() => setShowLyrics(value => !value)} aria-expanded={showLyrics} aria-label={showLyrics ? "Hide lyrics" : "Show lyrics"}>♫ <span>Lyrics</span></button>
-          <button className="lyrics-fullscreen" onClick={() => setFullScreenOpen(true)} aria-label="Open fullscreen lyrics">⛶</button>
-        </div>
-      </div>
-      {audioUrl && isYouTube && youtubeId && <section className={`youtube-player-panel ${youtubeMinimized ? "minimized" : ""}`} aria-label="YouTube full-song player">
-        <header>
-          <span>FULL SONG · YOUTUBE</span>
-          <div className="youtube-panel-actions">
-            <button
-              type="button"
-              onClick={() => setYoutubeMinimized(value => !value)}
-              aria-expanded={!youtubeMinimized}
-              aria-label={youtubeMinimized ? "Enlarge YouTube player" : "Shrink YouTube player"}
-            >{youtubeMinimized ? "LARGE" : "SMALL"}</button>
-            <a href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">OPEN ↗</a>
+        </section>}
+
+        <div className="bottom-player" role="region" aria-label="Music player">
+          <div className="player-track">
+            {currentArtist?.image && <img src={currentArtist.image} alt="" />}
+            <div className="player-track-copy">
+              <strong title={currentSongTitle}>{currentSongTitle || "Unknown track"}</strong>
+              <span role={playbackError || playbackNotice ? "status" : undefined}>{playbackError || playbackNotice || (isLoading ? "Finding audio…" : hasEnded ? (isPreview ? "Preview finished" : "Finished") : isPreview ? `30-second preview · ${currentArtist?.name || ""}` : isYouTube ? `Full song via YouTube · ${currentArtist?.name || ""}` : currentArtist?.name)}</span>
+            </div>
           </div>
-        </header>
-        <div className="youtube-player-frame">
-          <YouTubeEmbedPlayer
-            key={audioUrl}
-            videoId={youtubeId}
-            onReady={() => {
+          {audioUrl && !isYouTube && <audio ref={fullAudioRef} className="player-audio" controls autoPlay preload="auto" src={audioSourceType === "hls" ? undefined : audioUrl}
+            onLoadedMetadata={event => { event.currentTarget.currentTime = 0 }}
+            onCanPlay={() => {
               setReadyUrl(audioUrl)
               setPlaybackError("")
-              setPlaybackNotice("Full song ready — tap YouTube play if it doesn’t start")
+              if (fullAudioRef.current?.paused) fullAudioRef.current.play().catch(error => {
+                if (error?.name === "NotAllowedError") {
+                  setPlaybackNotice(isPreview ? "Preview ready — tap play" : "Ready — tap play")
+                } else {
+                  setPlaybackError("Audio couldn’t start. Please try again.")
+                }
+              })
             }}
-            onPlaying={() => {
-              playbackRef.current.playing = true
-              setEndedUrl("")
-              setPlaybackNotice("")
-            }}
-            onPause={buffering => {
-              playbackRef.current.playing = false
-              if (buffering) setPlaybackNotice("Buffering full song…")
-              else setPlaybackNotice("")
-            }}
-            onTimeUpdate={time => {
-              setCurrentTime(time)
-              playbackRef.current.time = time
+            onTimeUpdate={event => {
+              setCurrentTime(event.currentTarget.currentTime)
+              playbackRef.current.time = event.currentTarget.currentTime
             }}
             onEnded={handleTrackEnded}
-            onError={fallBackFromYouTube}
-          />
+            onPlay={() => { playbackRef.current.playing = true; setEndedUrl(""); setPlaybackNotice("") }}
+            onPause={() => { playbackRef.current.playing = false }}
+            onError={() => setPlaybackError("Audio couldn’t load. Please try another track.")} />}
+          {audioUrl && isYouTube && youtubeId && <div className="youtube-source-status"><i /><span><strong>Full song</strong><small>Playing through YouTube</small></span></div>}
+          <div className="player-actions">
+            <button className={`lyrics-toggle ${showLyrics ? "active" : ""}`} onClick={() => setShowLyrics(value => !value)} aria-expanded={showLyrics} aria-label={showLyrics ? "Hide lyrics" : "Show lyrics"}>♫ <span>Lyrics</span></button>
+            <button className="lyrics-fullscreen" onClick={() => setFullScreenOpen(true)} aria-label="Open fullscreen lyrics">⛶</button>
+          </div>
         </div>
-      </section>}
+      </div>
       <FullScreenLyrics isOpen={fullScreenOpen} onClose={() => setFullScreenOpen(false)} currentArtist={currentArtist}
         currentSongTitle={currentSongTitle} lyrics={lyrics} syncedLyrics={syncedLyrics} activeLine={activeLine} />
     </>

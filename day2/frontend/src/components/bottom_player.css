@@ -1,7 +1,12 @@
-.bottom-player {
+.playback-dock {
   position: fixed;
   z-index: 100;
   inset: auto 0 0;
+  isolation: isolate;
+}
+.bottom-player {
+  position: relative;
+  z-index: 2;
   min-height: 88px;
   display: grid;
   grid-template-columns: minmax(180px, 256px) minmax(160px, 1fr) auto;
@@ -19,8 +24,11 @@
 .player-track-copy strong { overflow: hidden; color: var(--finix-text); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .player-track-copy span { overflow: hidden; color: var(--finix-text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .player-audio { width: 100%; height: 40px; min-width: 0; color-scheme: dark; accent-color: var(--finix-accent); }
-.youtube-source-link { justify-self: center; color: var(--finix-text-secondary); font-size: 10px; font-weight: 700; letter-spacing: .04em; text-decoration: none; }
-.youtube-source-link:hover { color: var(--finix-accent); }
+.youtube-source-status { min-width: 0; justify-self: center; display: flex; align-items: center; gap: 10px; color: var(--finix-text-secondary); }
+.youtube-source-status > i { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #ff3158; box-shadow: 0 0 0 4px rgba(255,49,88,.1); }
+.youtube-source-status > span { min-width: 0; display: grid; gap: 2px; }
+.youtube-source-status strong { color: var(--finix-text-secondary); font-size: 10px; font-weight: 700; }
+.youtube-source-status small { color: var(--finix-text-muted); font-size: 8px; white-space: nowrap; }
 .player-actions { display: flex; align-items: center; gap: 8px; }
 .lyrics-toggle, .lyrics-fullscreen { width: auto; height: 40px; display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 0 12px; border: 1px solid var(--finix-border); border-radius: 8px; background: var(--finix-surface-raised); color: var(--finix-text-secondary); font: inherit; font-size: 10px; cursor: pointer; transition: color .18s ease, border-color .18s ease, background .18s ease, transform .18s ease; }
 .lyrics-toggle:hover, .lyrics-fullscreen:hover, .lyrics-toggle.active { border-color: rgba(197,243,106,.4); background: rgba(197,243,106,.08); color: var(--finix-accent); }
@@ -42,16 +50,20 @@
 .lyrics-note { margin: 24px 0 12px; color: var(--finix-text-muted); font-size: 10px; text-align: left; }
 .lyrics-plain { min-height: 0; flex: 1; overflow-y: auto; margin: 16px 0 0; outline: 0; color: var(--finix-text-secondary); font: inherit; font-size: 12px; line-height: 1.8; white-space: pre-wrap; }
 .lyrics-plain:focus-visible { outline: 2px solid rgba(197,243,106,.55); outline-offset: 2px; }
-.youtube-player-panel { position: fixed; z-index: 98; right: 24px; bottom: 104px; width: min(356px, calc(100vw - 48px)); overflow: hidden; border: 1px solid var(--finix-border-strong); border-radius: 12px; background: #080a08; box-shadow: 0 20px 60px rgba(0,0,0,.55); transition: width .2s ease, right .2s ease; }
-.youtube-player-panel.minimized { width: min(204px, calc(100vw - 32px)); }
-.youtube-player-panel > header { height: 36px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 12px; background: rgba(21,24,21,.98); }
-.youtube-player-panel > header span { color: var(--finix-accent); font-size: 8px; font-weight: 800; letter-spacing: .14em; }
+.lyrics-drawer.youtube-active { right: auto; left: 24px; }
+.youtube-player-panel { position: absolute; z-index: 1; right: max(24px, env(safe-area-inset-right)); bottom: calc(100% - 1px); width: min(400px, calc(100vw - 48px)); overflow: hidden; border: 1px solid var(--finix-border-strong); border-bottom-color: rgba(87,96,83,.35); border-radius: 14px 14px 0 0; background: #080a08; box-shadow: 0 -18px 54px rgba(0,0,0,.46); transition: width .2s ease, right .2s ease; }
+.youtube-player-panel.minimized { width: min(232px, calc(100vw - 32px)); }
+.youtube-player-panel > header { height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 0 9px 0 13px; border-bottom: 1px solid rgba(255,255,255,.06); background: rgba(21,24,21,.98); }
+.youtube-provider { min-width: 0; display: inline-flex; align-items: center; gap: 8px; overflow: hidden; color: var(--finix-text-secondary); font-size: 9px; font-weight: 750; letter-spacing: .1em; text-transform: uppercase; text-overflow: ellipsis; white-space: nowrap; }
+.youtube-provider > i { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 2px; background: #ff3158; box-shadow: 0 0 0 3px rgba(255,49,88,.1); }
 .youtube-panel-actions { display: flex; align-items: center; gap: 9px; }
-.youtube-player-panel > header a, .youtube-player-panel > header button { padding: 4px 0; border: 0; background: transparent; color: var(--finix-text-muted); font: inherit; font-size: 8px; font-weight: 800; letter-spacing: .08em; text-decoration: none; cursor: pointer; }
-.youtube-player-panel > header a:hover, .youtube-player-panel > header button:hover { color: var(--finix-text); }
+.youtube-panel-icon { width: 28px; height: 28px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 7px; background: transparent; color: var(--finix-text-muted); text-decoration: none; cursor: pointer; transition: color .18s ease, background .18s ease; }
+.youtube-panel-icon:hover { background: rgba(255,255,255,.06); color: var(--finix-text); }
+.youtube-panel-icon:focus-visible { outline: 2px solid rgba(197,243,106,.62); outline-offset: 1px; }
+.youtube-panel-icon svg { width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .youtube-player-panel.minimized > header { gap: 8px; padding-inline: 9px; }
-.youtube-player-panel.minimized > header > span { overflow: hidden; font-size: 7px; text-overflow: ellipsis; white-space: nowrap; }
-.youtube-player-frame { width: 100%; height: 200px; background: #000; }
+.youtube-player-panel.minimized .youtube-provider { font-size: 8px; }
+.youtube-player-frame { width: 100%; aspect-ratio: 16 / 9; background: #000; }
 .youtube-player-host, .youtube-player-host iframe { width: 100%; height: 100%; display: block; border: 0; }
 @keyframes lyrics-enter { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
 
@@ -63,15 +75,18 @@
   .player-track-copy strong { font-size: 10px; }
   .player-track-copy span { font-size: 9px; }
   .player-audio { grid-area: audio; height: 32px; }
-  .youtube-source-link { grid-area: audio; justify-self: start; }
+  .youtube-source-status { grid-area: audio; justify-self: start; min-height: 32px; }
   .player-actions { grid-area: actions; }
   .lyrics-toggle, .lyrics-fullscreen { height: 34px; }
   .lyrics-fullscreen { width: 34px; }
   .lyrics-drawer { right: 16px; bottom: 112px; width: calc(100vw - 32px); height: min(60vh, 480px); max-height: min(60vh, 480px); padding: 16px; }
-  .youtube-player-panel { right: 16px; bottom: 112px; width: calc(100vw - 32px); }
+  .lyrics-drawer.youtube-active { right: max(12px, env(safe-area-inset-right)); bottom: calc(112px + env(safe-area-inset-bottom) + 56.25vw + 34px); left: max(12px, env(safe-area-inset-left)); width: auto; height: min(32dvh, 300px); max-height: min(32dvh, 300px); }
+  .lyrics-drawer.youtube-active.youtube-minimized { bottom: calc(290px + env(safe-area-inset-bottom)); height: min(48dvh, 420px); max-height: min(48dvh, 420px); }
+  .youtube-player-panel { right: max(12px, env(safe-area-inset-right)); bottom: calc(100% - 1px); width: calc(100vw - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right))); }
+  .youtube-player-panel.minimized { width: min(224px, calc(100vw - 24px)); }
 }
 
 @media (prefers-reduced-motion: reduce) {
   .lyrics-drawer { animation: none; }
-  .lyrics-toggle, .lyrics-fullscreen, .lyric-line { transition: none; }
+  .lyrics-toggle, .lyrics-fullscreen, .lyric-line, .youtube-panel-icon, .youtube-player-panel { transition: none; }
 }

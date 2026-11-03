@@ -126,7 +126,7 @@ body, #root {
 
   .youtube-player-panel {
     right: max(12px, env(safe-area-inset-right));
-    bottom: calc(112px + env(safe-area-inset-bottom));
+    bottom: calc(100% - 1px);
     max-width: calc(100vw - max(24px, env(safe-area-inset-left) + env(safe-area-inset-right)));
   }
 
@@ -135,6 +135,14 @@ body, #root {
     bottom: calc(112px + env(safe-area-inset-bottom));
     left: max(12px, env(safe-area-inset-left));
     width: auto;
+  }
+
+  .lyrics-drawer.youtube-active {
+    bottom: calc(112px + env(safe-area-inset-bottom) + 56.25vw + 34px);
+  }
+
+  .lyrics-drawer.youtube-active.youtube-minimized {
+    bottom: calc(290px + env(safe-area-inset-bottom));
   }
 
   .fullscreen-lyrics-close {
@@ -380,12 +388,6 @@ body, #root {
     gap: 5px;
   }
 
-  .youtube-source-link {
-    max-width: 56vw;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
 }
 
 @media (max-width: 360px) {
