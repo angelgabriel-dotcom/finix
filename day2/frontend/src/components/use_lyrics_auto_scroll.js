@@ -19,6 +19,7 @@ export function useLyricsAutoScroll({
   const containerRef = useRef(null)
   const activeLineRef = useRef(null)
   const resumeTimerRef = useRef(null)
+  const scrollFrameRef = useRef(null)
   const stateKey = String(resetKey || "")
   const [pauseState, setPauseState] = useState({ key: "", paused: false })
   const paused = pauseState.key === stateKey && pauseState.paused
@@ -26,6 +27,11 @@ export function useLyricsAutoScroll({
   const clearResumeTimer = useCallback(() => {
     if (resumeTimerRef.current) window.clearTimeout(resumeTimerRef.current)
     resumeTimerRef.current = null
+  }, [])
+
+  const cancelScrollAnimation = useCallback(() => {
+    if (scrollFrameRef.current !== null) window.cancelAnimationFrame(scrollFrameRef.current)
+    scrollFrameRef.current = null
   }, [])
 
   const resume = useCallback(() => {
@@ -36,6 +42,7 @@ export function useLyricsAutoScroll({
   const pause = useCallback(() => {
     if (!enabled) return
     clearResumeTimer()
+    cancelScrollAnimation()
     setPauseState({ key: stateKey, paused: true })
     resumeTimerRef.current = window.setTimeout(() => {
       setPauseState(current => current.key === stateKey
@@ -43,7 +50,7 @@ export function useLyricsAutoScroll({
         : current)
       resumeTimerRef.current = null
     }, resumeDelay)
-  }, [clearResumeTimer, enabled, resumeDelay, stateKey])
+  }, [cancelScrollAnimation, clearResumeTimer, enabled, resumeDelay, stateKey])
 
   const handleKeyDown = useCallback(event => {
     if (NAVIGATION_KEYS.has(event.key)) pause()
@@ -55,23 +62,57 @@ export function useLyricsAutoScroll({
     if (bounds.right - event.clientX <= 20) pause()
   }, [pause])
 
-  useEffect(() => () => clearResumeTimer(), [clearResumeTimer])
+  useEffect(() => () => {
+    clearResumeTimer()
+    cancelScrollAnimation()
+  }, [cancelScrollAnimation, clearResumeTimer])
 
   useEffect(() => {
+    cancelScrollAnimation()
     if (!enabled || paused || activeLine < 0) return undefined
-    const frame = window.requestAnimationFrame(() => {
+
+    scrollFrameRef.current = window.requestAnimationFrame(() => {
       const container = containerRef.current
-      const line = activeLineRef.current
+      const line = container?.querySelector('[aria-current="true"]') || activeLineRef.current
+      scrollFrameRef.current = null
       if (!container || !line) return
-      const target = line.offsetTop - (container.clientHeight - line.offsetHeight) / 2
+
+      const containerBounds = container.getBoundingClientRect()
+      const lineBounds = line.getBoundingClientRect()
+      const unclampedTarget = container.scrollTop
+        + lineBounds.top
+        - containerBounds.top
+        - (container.clientHeight - lineBounds.height) / 2
+      const target = Math.max(0, Math.min(
+        unclampedTarget,
+        container.scrollHeight - container.clientHeight,
+      ))
+      const start = container.scrollTop
+      const distance = target - start
       const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches
-      container.scrollTo({
-        top: Math.max(0, target),
-        behavior: reduceMotion ? "auto" : "smooth",
-      })
+
+      if (reduceMotion || Math.abs(distance) < 2) {
+        container.scrollTop = target
+        scrollFrameRef.current = null
+        return
+      }
+
+      const startedAt = window.performance.now()
+      const duration = Math.min(560, Math.max(320, Math.abs(distance) * .45))
+      const animate = now => {
+        const progress = Math.min(1, (now - startedAt) / duration)
+        const eased = 1 - Math.pow(1 - progress, 3)
+        container.scrollTop = start + distance * eased
+        if (progress < 1) {
+          scrollFrameRef.current = window.requestAnimationFrame(animate)
+        } else {
+          scrollFrameRef.current = null
+        }
+      }
+      scrollFrameRef.current = window.requestAnimationFrame(animate)
     })
-    return () => window.cancelAnimationFrame(frame)
-  }, [activeLine, enabled, paused])
+    return cancelScrollAnimation
+  }, [activeLine, cancelScrollAnimation, enabled, paused])
 
   return {
     activeLineRef,

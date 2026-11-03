@@ -55,11 +55,29 @@ export default function FullScreenLyrics({
     }
   }, [currentArtist?.image])
 
+  useEffect(() => {
+    if (!isOpen) return undefined
+    const previousOverflow = document.body.style.overflow
+    const closeOnEscape = event => {
+      if (event.key === "Escape") onClose()
+    }
+    document.body.style.overflow = "hidden"
+    window.addEventListener("keydown", closeOnEscape)
+    return () => {
+      document.body.style.overflow = previousOverflow
+      window.removeEventListener("keydown", closeOnEscape)
+    }
+  }, [isOpen, onClose])
+
   return (
     <AnimatePresence>
       {isOpen && (
         <motion.div
+          id="fullscreen-lyrics"
           className="fullscreen-lyrics"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="fullscreen-lyrics-title"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -93,7 +111,9 @@ export default function FullScreenLyrics({
 
           <button
             className="fullscreen-lyrics-close"
+            type="button"
             onClick={onClose}
+            aria-label="Close fullscreen lyrics"
             style={{
               position: "absolute",
               top: "24px",
@@ -141,7 +161,7 @@ export default function FullScreenLyrics({
                 marginBottom: "16px"
               }}
             />
-            <h2 className="fullscreen-lyrics-title" style={{ color: "#fff", fontSize: "18px", fontWeight: "600", marginBottom: "2px" }}>
+            <h2 id="fullscreen-lyrics-title" className="fullscreen-lyrics-title" style={{ color: "#fff", fontSize: "18px", fontWeight: "600", marginBottom: "2px" }}>
               {currentSongTitle}
             </h2>
             <p className="fullscreen-lyrics-artist" style={{ color: "#b3b3b3", fontSize: "14px", marginBottom: "32px" }}>
