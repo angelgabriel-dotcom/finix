@@ -67,6 +67,7 @@ export default function FullScreenLyrics({
     <AnimatePresence>
       {isOpen && (
         <motion.div
+          className="fullscreen-lyrics"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -99,6 +100,7 @@ export default function FullScreenLyrics({
           />
 
           <button
+            className="fullscreen-lyrics-close"
             onClick={onClose}
             style={{
               position: "absolute",
@@ -120,6 +122,7 @@ export default function FullScreenLyrics({
           </button>
 
           <div
+            className="fullscreen-lyrics-content"
             style={{
               position: "relative",
               zIndex: 5,
@@ -131,6 +134,7 @@ export default function FullScreenLyrics({
             }}
           >
             <motion.img
+              className="fullscreen-lyrics-art"
               src={currentArtist?.image}
               alt={currentArtist?.name}
               initial={{ scale: reduceMotion ? 1 : 0.8, opacity: 0 }}
@@ -145,14 +149,15 @@ export default function FullScreenLyrics({
                 marginBottom: "16px"
               }}
             />
-            <h2 style={{ color: "#fff", fontSize: "18px", fontWeight: "600", marginBottom: "2px" }}>
+            <h2 className="fullscreen-lyrics-title" style={{ color: "#fff", fontSize: "18px", fontWeight: "600", marginBottom: "2px" }}>
               {currentSongTitle}
             </h2>
-            <p style={{ color: "#b3b3b3", fontSize: "14px", marginBottom: "32px" }}>
+            <p className="fullscreen-lyrics-artist" style={{ color: "#b3b3b3", fontSize: "14px", marginBottom: "32px" }}>
               {currentArtist?.name}
             </p>
 
             <div
+              className="fullscreen-lyrics-scroll"
               ref={scrollContainerRef}
               onScroll={handleUserScroll}
               style={{
@@ -171,6 +176,7 @@ export default function FullScreenLyrics({
                   const distance = Math.abs(i - activeLine)
                   return (
                     <motion.p
+                      className={`fullscreen-lyric-line ${isActive ? "active" : ""}`}
                       key={i}
                       ref={isActive ? activeLineRef : null}
                       animate={{
@@ -192,7 +198,7 @@ export default function FullScreenLyrics({
                   )
                 })
               ) : (
-                <pre style={{
+                <pre className="fullscreen-lyrics-plain" style={{
                   color: "#d0d0d0",
                   fontSize: "18px",
                   lineHeight: "2",

@@ -4,6 +4,7 @@ import './index.css'
 import App from './App.jsx'
 import { MusicProvider } from './music_context.jsx'
 import { AuthProvider } from './auth_context.jsx'
+import './responsive.css'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>

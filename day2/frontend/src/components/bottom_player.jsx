@@ -24,6 +24,9 @@ export default function BottomPlayer() {
   const [currentTime, setCurrentTime] = useState(0)
   const [endedUrl, setEndedUrl] = useState("")
   const [fullScreenOpen, setFullScreenOpen] = useState(false)
+  const [youtubeMinimized, setYoutubeMinimized] = useState(() => window.matchMedia(
+    "(max-width: 760px), (max-height: 600px) and (pointer: coarse)"
+  ).matches)
   const trackKey = `${currentArtist?.name || ""}:${currentSongTitle || ""}`
   const isLoading = !playbackError && (!audioUrl || readyUrl !== audioUrl)
   const hasEnded = Boolean(audioUrl) && endedUrl === audioUrl
@@ -264,8 +267,19 @@ export default function BottomPlayer() {
           <button className="lyrics-fullscreen" onClick={() => setFullScreenOpen(true)} aria-label="Open fullscreen lyrics">⛶</button>
         </div>
       </div>
-      {audioUrl && isYouTube && youtubeId && <section className="youtube-player-panel" aria-label="YouTube full-song player">
-        <header><span>FULL SONG · YOUTUBE</span><a href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">OPEN ↗</a></header>
+      {audioUrl && isYouTube && youtubeId && <section className={`youtube-player-panel ${youtubeMinimized ? "minimized" : ""}`} aria-label="YouTube full-song player">
+        <header>
+          <span>FULL SONG · YOUTUBE</span>
+          <div className="youtube-panel-actions">
+            <button
+              type="button"
+              onClick={() => setYoutubeMinimized(value => !value)}
+              aria-expanded={!youtubeMinimized}
+              aria-label={youtubeMinimized ? "Enlarge YouTube player" : "Shrink YouTube player"}
+            >{youtubeMinimized ? "LARGE" : "SMALL"}</button>
+            <a href={`https://www.youtube.com/watch?v=${youtubeId}`} target="_blank" rel="noreferrer">OPEN ↗</a>
+          </div>
+        </header>
         <div className="youtube-player-frame">
           <YouTubeEmbedPlayer
             key={audioUrl}
