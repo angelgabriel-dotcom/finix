@@ -1,10 +1,11 @@
 import { useRef, useState, useEffect } from "react"
 import { useMusic } from "../music_context"
 import { useAuth } from "../auth_context"
-import { extractArtistAndTitle } from "../utils"
+import { extractArtistAndTitle, parseSyncedLyrics } from "../utils"
 import { API_BASE_URL } from "../api"
 import FullScreenLyrics from "./fullscreenlyrics"
 import YouTubeEmbedPlayer from "./youtube_embed_player"
+import { useLyricsAutoScroll } from "./use_lyrics_auto_scroll"
 import "./bottom_player.css"
 
 function youtubeVideoId(url) {
@@ -187,20 +188,7 @@ export default function BottomPlayer() {
       .then(data => {
         if (cancelled) return
         setLyrics(data.lyrics || "")
-        if (data.synced) {
-          const lines = data.synced.split("\n").flatMap(line => {
-            const timestamps = [...line.matchAll(/\[(\d+):(\d+(?:\.\d+)?)\]/g)]
-            if (!timestamps.length) return []
-            const text = line.replace(/\[\d+:\d+(?:\.\d+)?\]/g, "").trim()
-            return timestamps.map(([, minutes, seconds]) => ({
-              time: Number(minutes) * 60 + Number(seconds),
-              text
-            }))
-          }).sort((a, b) => a.time - b.time)
-          setSyncedLyrics(lines)
-        } else {
-          setSyncedLyrics([])
-        }
+        setSyncedLyrics(parseSyncedLyrics(data.synced))
       })
       .catch(() => {
         if (!cancelled) {
@@ -216,19 +204,49 @@ export default function BottomPlayer() {
     if (syncedLyrics[index].time > currentTime) break
     activeLine = index
   }
+  const {
+    activeLineRef: drawerActiveLineRef,
+    containerRef: drawerContainerRef,
+    paused: drawerAutoScrollPaused,
+    pause: pauseDrawerAutoScroll,
+    resume: resumeDrawerAutoScroll,
+    handleKeyDown: handleDrawerLyricsKeyDown,
+    handlePointerDown: handleDrawerPointerDown,
+  } = useLyricsAutoScroll({
+    activeLine,
+    enabled: showLyrics && syncedLyrics.length > 0,
+    resetKey: trackKey,
+  })
   if (!audioUrl && !currentSongTitle) return null
 
   return (
     <>
       {showLyrics && <section className="lyrics-drawer" aria-label="Lyrics">
         <header className="lyrics-drawer-header">
-          <div><span>NOW PLAYING</span><h2>Lyrics</h2></div>
+          <div><span>{syncedLyrics.length > 0 ? "TIME-SYNCED" : "NOW PLAYING"}</span><h2>Lyrics</h2></div>
           <button className="lyrics-close" onClick={() => setShowLyrics(false)} aria-label="Close lyrics">×</button>
         </header>
         {currentSongTitle && <p className="lyrics-track-name">{currentSongTitle} · {currentArtist?.name}</p>}
-        {syncedLyrics.length > 0 ? <div className="lyrics-lines">{syncedLyrics.map((line, index) => <p className={index === activeLine ? "lyric-line active" : "lyric-line"} key={`${line.time}-${index}`}>{line.text}</p>)}</div> : <>
-          {lyrics && <p className="lyrics-note">Synced lyrics aren’t available for this track.</p>}
-          <pre className="lyrics-plain">{lyrics || "Finding lyrics…"}</pre>
+        {drawerAutoScrollPaused && <button className="lyrics-auto-resume" type="button" onClick={resumeDrawerAutoScroll}>Auto-scroll paused · Resume</button>}
+        {syncedLyrics.length > 0 ? <div
+          className="lyrics-lines"
+          ref={drawerContainerRef}
+          onWheel={pauseDrawerAutoScroll}
+          onTouchMove={pauseDrawerAutoScroll}
+          onPointerDown={handleDrawerPointerDown}
+          onKeyDown={handleDrawerLyricsKeyDown}
+          role="list"
+          aria-label="Time-synchronized lyrics"
+          tabIndex={0}
+        >{syncedLyrics.map((line, index) => <p
+          className={index === activeLine ? "lyric-line active" : "lyric-line"}
+          key={`${line.time}-${index}`}
+          ref={index === activeLine ? drawerActiveLineRef : null}
+          role="listitem"
+          aria-current={index === activeLine ? "true" : undefined}
+        >{line.text}</p>)}</div> : <>
+          {lyrics && <p className="lyrics-note">Time-synced lyrics aren’t available for this track, so auto-scroll is disabled.</p>}
+          <pre className="lyrics-plain" tabIndex={0}>{lyrics || "Finding lyrics…"}</pre>
         </>}
       </section>}
 

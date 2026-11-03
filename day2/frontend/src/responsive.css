@@ -9,6 +9,25 @@ body, #root {
   overflow-x: hidden;
 }
 
+.fullscreen-lyrics-scroll {
+  outline: 0;
+  overscroll-behavior: contain;
+  padding-block: min(30vh, 220px);
+  scrollbar-gutter: stable;
+}
+
+.fullscreen-lyrics-scroll:focus-visible {
+  outline: 2px solid rgba(197,243,106,.55);
+  outline-offset: -2px;
+}
+
+.lyrics-auto-resume.fullscreen {
+  align-self: center;
+  flex: 0 0 auto;
+  margin: -16px 0 12px;
+  backdrop-filter: blur(12px);
+}
+
 @supports (min-height: 100dvh) {
   .discover-page,
   .home-dashboard,

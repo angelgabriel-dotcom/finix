@@ -1,6 +1,7 @@
-import { useEffect, useState, useRef } from "react"
+import { useEffect, useState } from "react"
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
 import { getColorSync } from "colorthief"
+import { useLyricsAutoScroll } from "./use_lyrics_auto_scroll"
 
 export default function FullScreenLyrics({
   isOpen,
@@ -13,22 +14,19 @@ export default function FullScreenLyrics({
 }) {
   const [canvasColor, setCanvasColor] = useState("197, 243, 106")
   const reduceMotion = useReducedMotion()
-  const [userScrolling, setUserScrolling] = useState(false)
-  const activeLineRef = useRef(null)
-  const scrollContainerRef = useRef(null)
-  const scrollTimeoutRef = useRef(null)
-
-  const handleUserScroll = () => {
-    setUserScrolling(true)
-
-    if (scrollTimeoutRef.current) {
-      clearTimeout(scrollTimeoutRef.current)
-    }
-
-    scrollTimeoutRef.current = setTimeout(() => {
-      setUserScrolling(false)
-    }, 3000)
-  }
+  const {
+    activeLineRef,
+    containerRef,
+    paused: autoScrollPaused,
+    pause: pauseAutoScroll,
+    resume: resumeAutoScroll,
+    handleKeyDown: handleLyricsKeyDown,
+    handlePointerDown: handleLyricsPointerDown,
+  } = useLyricsAutoScroll({
+    activeLine,
+    enabled: isOpen && syncedLyrics.length > 0,
+    resetKey: `${currentArtist?.name || ""}:${currentSongTitle || ""}`,
+  })
 
   useEffect(() => {
     if (!currentArtist?.image) return
@@ -56,12 +54,6 @@ export default function FullScreenLyrics({
       img.onerror = null
     }
   }, [currentArtist?.image])
-
-  useEffect(() => {
-    if (!userScrolling && activeLineRef.current) {
-      activeLineRef.current.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", block: "center" })
-    }
-  }, [activeLine, userScrolling, reduceMotion])
 
   return (
     <AnimatePresence>
@@ -156,10 +148,20 @@ export default function FullScreenLyrics({
               {currentArtist?.name}
             </p>
 
+            {autoScrollPaused && <button className="lyrics-auto-resume fullscreen" type="button" onClick={resumeAutoScroll}>
+              Auto-scroll paused · Resume
+            </button>}
+
             <div
               className="fullscreen-lyrics-scroll"
-              ref={scrollContainerRef}
-              onScroll={handleUserScroll}
+              ref={containerRef}
+              onWheel={pauseAutoScroll}
+              onTouchMove={pauseAutoScroll}
+              onPointerDown={handleLyricsPointerDown}
+              onKeyDown={handleLyricsKeyDown}
+              role={syncedLyrics.length > 0 ? "list" : undefined}
+              aria-label={syncedLyrics.length > 0 ? "Time-synchronized lyrics" : "Lyrics"}
+              tabIndex={0}
               style={{
                 flex: 1,
                 width: "100%",
@@ -179,6 +181,8 @@ export default function FullScreenLyrics({
                       className={`fullscreen-lyric-line ${isActive ? "active" : ""}`}
                       key={i}
                       ref={isActive ? activeLineRef : null}
+                      role="listitem"
+                      aria-current={isActive ? "true" : undefined}
                       animate={{
                         opacity: isActive ? 1 : Math.max(0.25, 1 - distance * 0.2),
                         scale: isActive ? 1.08 : 1,
