@@ -11,6 +11,9 @@ frontend/node_modules/
 frontend/dist/
 media/hls/
 search_index.sqlite3*
+auth.sqlite3*
+listening.sqlite3*
+password_logins.txt*
 users.json
 *.mp3
 *.wav

@@ -257,3 +257,5 @@
   .quick-pick-grid { gap: 8px; }
   .home-artist-grid { gap: 8px; }
 }
+.recommendation-intro { max-width: 640px; margin: 0 0 20px; color: var(--finix-text-secondary); font-size: 12px; line-height: 1.7; }
+.recommendation-tag { display: inline-block; margin-top: 8px; padding: 4px 7px; border-radius: 5px; background: rgba(197,243,106,.08); color: var(--finix-accent); font-size: 9px; }

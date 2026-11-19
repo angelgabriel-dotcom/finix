@@ -1,51 +1,9 @@
 import { useLocation, useNavigate } from "react-router-dom"
-import { useEffect, useRef, useState } from "react"
+import { useEffect, useState } from "react"
 import { useMusic } from "../music_context"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
 import "./Player.css"
-
-async function warmHlsStart(manifestUrl) {
-  const response = await fetch(manifestUrl, { cache: "force-cache" })
-  if (!response.ok) throw new Error("Could not preload HLS manifest")
-  const manifest = await response.text()
-  const initMatch = manifest.match(/#EXT-X-MAP:[^\n]*URI="([^"]+)"/)
-  const firstSegment = manifest.split(/\r?\n/).find(line => line.trim() && !line.startsWith("#"))
-  const assets = [initMatch?.[1], firstSegment].filter(Boolean).map(path => new URL(path, manifestUrl).href)
-  await Promise.all(assets.map(async url => {
-    const asset = await fetch(url, { cache: "force-cache" })
-    if (!asset.ok) throw new Error("Could not preload HLS segment")
-    await asset.arrayBuffer()
-  }))
-}
-
-function getPlaybackSource(track, artistName, cache, requests, token, warm = false) {
-  const query = `${artistName} ${track.title}`
-  const key = String(track.id || query)
-  if (cache.has(key)) return Promise.resolve(cache.get(key))
-  if (requests.has(key)) return requests.get(key)
-
-  const params = new URLSearchParams({ query })
-  if (track.id) params.set("track_id", String(track.id))
-  if (Number(track.duration) > 0) params.set("duration", String(track.duration))
-  const pending = fetch(`${API_BASE_URL}/resolve-track?${params}`, {
-    headers: { Authorization: `Bearer ${token}` },
-  })
-    .then(response => {
-      if (!response.ok) throw new Error("Track source lookup failed")
-      return response.json()
-    })
-    .then(source => {
-      if (!source.url || !source.type) throw new Error("No playable source was found")
-      cache.set(key, source)
-      while (cache.size > 3) cache.delete(cache.keys().next().value)
-      if (warm && source.type === "hls") void warmHlsStart(source.url).catch(() => {})
-      return source
-    })
-    .finally(() => requests.delete(key))
-  requests.set(key, pending)
-  return pending
-}
 
 function PlayIcon() {
   return <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3.6c0-.5.55-.8.98-.52l6.08 4.1a1 1 0 0 1 0 1.64l-6.08 4.1A.63.63 0 0 1 5 12.4V3.6Z" fill="currentColor" /></svg>
@@ -64,18 +22,16 @@ function TrackRow({ track, index, onPlay }) {
 }
 
 export default function Player() {
-  const { state } = useLocation()
+  const { state, key: navigationKey } = useLocation()
   const artist = state?.artist
+  const requestedQueue = state?.queue
   const requestedSong = state?.song
   const requestedSongId = requestedSong?.id
   const requestedSongTitle = requestedSong?.title
   const requestedSongDuration = requestedSong?.duration
   const navigate = useNavigate()
   const { token } = useAuth()
-  const { setCurrentArtist, setAudioUrl, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex } = useMusic()
-  const playRequest = useRef(0)
-  const sourceCache = useRef(new Map())
-  const sourceRequests = useRef(new Map())
+  const { playTrack, setQueue, currentTrack, controller } = useMusic()
   const [profileResult, setProfileResult] = useState(null)
   const [bioResult, setBioResult] = useState(null)
   const [showAllTrending, setShowAllTrending] = useState(false)
@@ -88,11 +44,6 @@ export default function Player() {
   const bioName = profile?.artist?.name || artist?.name || ""
   const bioInfo = bioResult?.key === profileKey ? bioResult.data : null
   const bioLoading = Boolean(bioName) && !bioInfo
-
-  useEffect(() => {
-    sourceCache.current.clear()
-    sourceRequests.current.clear()
-  }, [token])
 
   useEffect(() => {
     if (!artist?.name) {
@@ -171,91 +122,25 @@ export default function Player() {
   }, [bioName, profileKey])
 
   useEffect(() => {
-    if (!artist?.name || !requestedSongTitle) return undefined
-    if (!token) {
-      navigate("/login")
-      return undefined
-    }
-    let active = true
-    const requestId = ++playRequest.current
-    setPlaybackError("")
-    setPlaybackNotice("Finding full track…")
-    setPlaybackQueue([])
-    setQueueIndex(-1)
-    setAudioUrl("")
-    setCurrentArtist(artist)
-    setCurrentSongTitle(requestedSongTitle)
-    getPlaybackSource(
-      { id: requestedSongId, title: requestedSongTitle, duration: requestedSongDuration },
-      artist.name,
-      sourceCache.current,
-      sourceRequests.current,
-      token,
-    )
-      .then(track => {
-        if (!active || requestId !== playRequest.current || !track.url || !track.type) return
-        setCurrentArtist(artist)
-        setCurrentSongTitle(requestedSongTitle)
-        setAudioUrl(track.url, track.type)
-        setPlaybackNotice("")
-      })
-    .catch(() => {
-      if (active && requestId === playRequest.current) {
-        setPlaybackNotice("")
-        setPlaybackError("Could not find a full-length match for this track.")
-      }
-    })
-    return () => { active = false }
-  }, [artist, navigate, requestedSongId, requestedSongTitle, requestedSongDuration, setAudioUrl, setCurrentArtist, setCurrentSongTitle, setPlaybackError, setPlaybackNotice, setPlaybackQueue, setQueueIndex, token])
+    if (!artist?.name || !requestedSongTitle) return
+    if (!token) { navigate("/login"); return }
+    void controller.playNavigationTrack({ id: requestedSongId, title: requestedSongTitle, duration: requestedSongDuration, artist }, navigationKey, { queue: requestedQueue || [], index: requestedQueue?.findIndex(track => String(track.id) === String(requestedSongId)) ?? -1 })
+  }, [artist, navigate, requestedSongId, requestedSongTitle, requestedSongDuration, requestedQueue, token, controller, navigationKey])
 
   useEffect(() => {
-    if (!requestedSongTitle || !profile) return
-    const lists = [profile.trending || [], profile.recent || []]
-    const list = lists.find(items => items.some(track => requestedSongId
-      ? String(track.id) === String(requestedSongId)
-      : track.title === requestedSongTitle))
+    if (!requestedSongTitle || !profile || requestedQueue?.length) return
+    const list = [profile.trending || [], profile.recent || []].find(items => items.some(track => requestedSongId
+      ? String(track.id) === String(requestedSongId) : track.title === requestedSongTitle))
     if (!list) return
-    const index = list.findIndex(track => requestedSongId
-      ? String(track.id) === String(requestedSongId)
-      : track.title === requestedSongTitle)
-    setPlaybackQueue(list)
-    setQueueIndex(index)
-  }, [profile, requestedSongId, requestedSongTitle, setPlaybackQueue, setQueueIndex])
+    const index = list.findIndex(track => requestedSongId ? String(track.id) === String(requestedSongId) : track.title === requestedSongTitle)
+    setQueue(list, index, { id: requestedSongId, title: requestedSongTitle, artist })
+  }, [profile, requestedSongId, requestedSongTitle, requestedQueue, artist, setQueue, currentTrack])
 
-  const handlePlay = async track => {
-    if (!token) {
-      navigate("/login")
-      return
-    }
-    const key = String(track.id || track.title)
-    const requestId = ++playRequest.current
-    setPlaybackError("")
-    setPlaybackNotice("Finding full track…")
-    setCurrentArtist(profile?.artist || artist)
-    setCurrentSongTitle(track.title)
-    setAudioUrl("")
-    try {
-      const artistName = profile?.artist?.name || artist.name
-      const result = await getPlaybackSource(track, artistName, sourceCache.current, sourceRequests.current, token)
-      if (requestId !== playRequest.current) return
-      setAudioUrl(result.url, result.type)
-      setPlaybackNotice("")
-
-      const list = trending.some(item => String(item.id) === key) ? trending
-        : recent.some(item => String(item.id) === key) ? recent : []
-      const index = list.findIndex(item => String(item.id) === key)
-      setPlaybackQueue(list)
-      setQueueIndex(index)
-      const nextTrack = index >= 0 ? list[index + 1] : null
-      if (nextTrack) {
-        void getPlaybackSource(nextTrack, artistName, sourceCache.current, sourceRequests.current, token, true).catch(() => {})
-      }
-    } catch {
-      if (requestId === playRequest.current) {
-        setPlaybackNotice("")
-        setPlaybackError("Could not find or start a full-length track. Please try again.")
-      }
-    }
+  const handlePlay = track => {
+    if (!token) { navigate("/login"); return }
+    const list = (profile?.trending || []).some(item => String(item.id) === String(track.id)) ? profile.trending : profile?.recent || []
+    const index = list.findIndex(item => String(item.id) === String(track.id))
+    void playTrack(track, { artist: profile?.artist || artist, queue: list, index })
   }
 
   const displayedArtist = { ...(artist || {}), ...(profile?.artist || {}) }

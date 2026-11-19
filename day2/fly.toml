@@ -4,6 +4,8 @@ primary_region = "jnb"
 [env]
   FINIX_AUTH_DB = "/data/auth.sqlite3"
   FINIX_SEARCH_DB = "/data/search_index.sqlite3"
+  FINIX_LISTENING_DB = "/data/listening.sqlite3"
+  FINIX_HLS_DIR = "/data/hls"
 
 [mounts]
   source = "finix_data"

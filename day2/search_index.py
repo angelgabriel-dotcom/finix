@@ -1,10 +1,12 @@
 """Small local FTS5 index for fast track and artist search."""
 
+import json
 import logging
 import os
 import sqlite3
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 from rapidfuzz import fuzz, process
@@ -14,7 +16,7 @@ DB_PATH = Path(os.environ.get("FINIX_SEARCH_DB", Path(__file__).with_name("searc
 _lock = threading.RLock()
 _db: sqlite3.Connection | None = None
 _db_pid: int | None = None
-_records: list[tuple[str, str, str, int, str, str, str]] | None = None
+_records: list[tuple[str, str, str, int, str, str, str, str]] | None = None
 
 
 def _connection() -> sqlite3.Connection:
@@ -39,7 +41,8 @@ def _connection() -> sqlite3.Connection:
                 duration INTEGER NOT NULL DEFAULT 0,
                 image TEXT NOT NULL DEFAULT '',
                 artist_image TEXT NOT NULL DEFAULT '',
-                preview TEXT NOT NULL DEFAULT ''
+                preview TEXT NOT NULL DEFAULT '',
+                metadata TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist COLLATE NOCASE);
             CREATE TABLE IF NOT EXISTS youtube_matches (
@@ -68,11 +71,42 @@ def _connection() -> sqlite3.Connection:
         columns = {row[1] for row in _db.execute("PRAGMA table_info(tracks)")}
         if "preview" not in columns:
             _db.execute("ALTER TABLE tracks ADD COLUMN preview TEXT NOT NULL DEFAULT ''")
+        if "metadata" not in columns:
+            _db.execute("ALTER TABLE tracks ADD COLUMN metadata TEXT NOT NULL DEFAULT '{}'")
+        _db.commit()
         _records = [tuple(row) for row in _db.execute(
-            "SELECT id,title,artist,duration,image,artist_image,preview FROM tracks"
+            "SELECT id,title,artist,duration,image,artist_image,preview,metadata FROM tracks"
         ).fetchall()]
         _db_pid = process_id
     return _db
+
+
+def track_metadata(track: dict) -> dict:
+    metadata = {}
+    for name in ("bpm", "energy"):
+        value = track.get(name)
+        if isinstance(value, (int, float)) and not isinstance(value, bool) and (0 < value <= 300 if name == "bpm" else 0 <= value <= 1):
+            metadata[name] = value
+    for name in ("mood", "release_date", "album_title"):
+        if track.get(name): metadata[name] = str(track[name])[:200]
+    for name in ("genres", "genre_ids"):
+        if isinstance(track.get(name), list) and track[name]: metadata[name] = [str(value)[:100] for value in track[name][:20]]
+    if (track.get("artist") or {}).get("id"):
+        metadata["artist_id"] = str(track["artist"]["id"])
+    return metadata
+
+
+def row_track(row) -> dict:
+    try:
+        metadata = json.loads(row["metadata"] or "{}")
+    except (ValueError, TypeError):
+        metadata = {}
+    if not isinstance(metadata, dict): metadata = {}
+    return {
+        **metadata, "id": row["id"], "title": row["title"], "duration": row["duration"],
+        "image": row["image"], "preview": row["preview"],
+        "artist": {"id": metadata.get("artist_id", ""), "name": row["artist"], "image": row["artist_image"]},
+    }
 
 
 def upsert_tracks(tracks: list[dict]) -> int:
@@ -87,23 +121,21 @@ def upsert_tracks(tracks: list[dict]) -> int:
             continue
         rows.append((track_id, title, name, int(track.get("duration") or 0),
                      str(track.get("image") or ""), str(artist.get("image") or ""),
-                     str(track.get("preview") or "")))
+                     str(track.get("preview") or ""), json.dumps(track_metadata(track))))
     if not rows:
         return 0
     global _records
     with _lock:
         db = _connection()
         db.executemany(
-            """INSERT INTO tracks(id,title,artist,duration,image,artist_image,preview) VALUES(?,?,?,?,?,?,?)
+            """INSERT INTO tracks(id,title,artist,duration,image,artist_image,preview,metadata) VALUES(?,?,?,?,?,?,?,?)
                ON CONFLICT(id) DO UPDATE SET title=excluded.title, artist=excluded.artist,
                duration=excluded.duration, image=excluded.image, artist_image=excluded.artist_image,
-               preview=excluded.preview""",
+               preview=excluded.preview, metadata=json_patch(tracks.metadata,excluded.metadata)""",
             rows,
         )
         db.commit()
-        by_id = {record[0]: record for record in (_records or [])}
-        by_id.update({row[0]: row for row in rows})
-        _records = list(by_id.values())
+        _records = [tuple(row) for row in db.execute("SELECT id,title,artist,duration,image,artist_image,preview,metadata FROM tracks").fetchall()]
     return len(rows)
 
 
@@ -111,6 +143,13 @@ def _fts_query(term: str) -> str:
     # Quote each token, add prefix matching, and keep FTS operators user-controlled out.
     tokens = [token.replace('"', '""') for token in term.split() if token]
     return " AND ".join(f'"{token}"*' for token in tokens)
+
+
+def _search_text(value: str) -> str:
+    return " ".join("".join(
+        char for char in unicodedata.normalize("NFKD", str(value).casefold())
+        if not unicodedata.combining(char)
+    ).split())
 
 
 def search_catalog(term: str, limit: int = 14) -> dict:
@@ -142,22 +181,22 @@ def search_catalog(term: str, limit: int = 14) -> dict:
                 for record in candidate_records
             }
             for label, score, _ in process.extract(
-                query, list(candidate_lookup), scorer=fuzz.WRatio,
+                query, list(candidate_lookup), scorer=fuzz.WRatio, processor=_search_text,
                 limit=max(limit * 3, 30), score_cutoff=48,
             ):
                 candidate = candidate_lookup[label]
                 rows.append({
                     "id": candidate[0], "title": candidate[1], "artist": candidate[2],
                     "duration": candidate[3], "image": candidate[4],
-                    "artist_image": candidate[5], "preview": candidate[6], "relevance": -score / 1000,
+                    "artist_image": candidate[5], "preview": candidate[6], "metadata": candidate[7], "relevance": -score / 1000,
                 })
 
     # Higher title match weight, then artist match; keep stable results on ties.
     ranked = []
     for row in rows:
-        title_score = fuzz.WRatio(query, row["title"])
-        artist_score = fuzz.WRatio(query, row["artist"])
-        combined = max(title_score, artist_score * 0.88, fuzz.WRatio(query, row["title"] + " " + row["artist"]) * 0.82)
+        title_score = fuzz.WRatio(query, row["title"], processor=_search_text)
+        artist_score = fuzz.WRatio(query, row["artist"], processor=_search_text)
+        combined = max(title_score, artist_score * 0.88, fuzz.WRatio(query, row["title"] + " " + row["artist"], processor=_search_text) * 0.82)
         ranked.append((combined, float(row["relevance"]), row))
     ranked.sort(key=lambda item: (-item[0], item[1], item[2]["title"].casefold()))
 
@@ -170,11 +209,7 @@ def search_catalog(term: str, limit: int = 14) -> dict:
             continue
         key = row["id"]
         if key not in seen:
-            tracks.append({
-                "id": row["id"], "title": row["title"], "duration": row["duration"],
-                "image": row["image"], "preview": row["preview"],
-                "artist": {"name": row["artist"], "image": row["artist_image"]},
-            })
+            tracks.append(row_track(row))
             seen.add(key)
         artist_key = row["artist"].casefold()
         if artist_key not in artist_seen:
@@ -194,17 +229,13 @@ def catalog_track_by_id(track_id: str) -> dict | None:
     """Return one indexed track for playback-source fallback lookup."""
     with _lock:
         row = _connection().execute(
-            """SELECT id,title,artist,duration,image,artist_image,preview
+            """SELECT id,title,artist,duration,image,artist_image,preview,metadata
                FROM tracks WHERE id = ?""",
             (track_id.strip(),),
         ).fetchone()
     if not row:
         return None
-    return {
-        "id": row["id"], "title": row["title"], "duration": row["duration"],
-        "image": row["image"], "preview": row["preview"],
-        "artist": {"name": row["artist"], "image": row["artist_image"]},
-    }
+    return row_track(row)
 
 
 def youtube_match(cache_key: str) -> dict | None:
@@ -257,34 +288,20 @@ def catalog_tracks(limit: int = 100) -> list[dict]:
     """Return saved chart tracks in the same shape used by the Discover page."""
     with _lock:
         rows = _connection().execute(
-            """SELECT id,title,artist,duration,image,artist_image,preview
+            """SELECT id,title,artist,duration,image,artist_image,preview,metadata
                FROM tracks ORDER BY rowid DESC LIMIT ?""",
             (max(0, min(int(limit), 500)),),
         ).fetchall()
-    return [
-        {
-            "id": row["id"], "title": row["title"], "duration": row["duration"],
-            "image": row["image"], "preview": row["preview"],
-            "artist": {"name": row["artist"], "image": row["artist_image"]},
-        }
-        for row in rows
-    ]
+    return [row_track(row) for row in rows]
 
 
 def artist_catalog_tracks(name: str, limit: int = 20) -> list[dict]:
     """Return already-indexed chart tracks for an artist as an offline fallback."""
     with _lock:
         rows = _connection().execute(
-            """SELECT id,title,artist,duration,image,artist_image,preview
+            """SELECT id,title,artist,duration,image,artist_image,preview,metadata
                FROM tracks WHERE artist = ? COLLATE NOCASE
                ORDER BY rowid DESC LIMIT ?""",
             (name.strip(), limit),
         ).fetchall()
-    return [
-        {
-            "id": row["id"], "title": row["title"], "duration": row["duration"], "preview": row["preview"],
-            "image": row["image"], "release_date": "",
-            "artist": {"name": row["artist"], "image": row["artist_image"]},
-        }
-        for row in rows
-    ]
+    return [row_track(row) for row in rows]

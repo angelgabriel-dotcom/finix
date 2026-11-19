@@ -60,9 +60,9 @@ function localSearchResults(query, tracks = [], artists = []) {
   }
 }
 
-function readHistory() {
+function readHistory(account) {
   try {
-    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]")
+    const saved = JSON.parse(localStorage.getItem(`${HISTORY_KEY}:${account}`) || "[]")
     return Array.isArray(saved) ? saved : []
   } catch {
     return []
@@ -80,6 +80,7 @@ function TrackCard({ track, index, onPlay }) {
       </button>
       <button className="home-track-title" onClick={() => onPlay(track)} title={track.title}>{track.title}</button>
       <span className="home-track-artist">{track.artist?.name || "Unknown artist"}</span>
+      {track.recommendation_kind && <span className="recommendation-tag" title={track.recommendation_reason}>{track.recommendation_kind === "familiar" ? "Familiar sounds" : "A fresh pick"}</span>}
     </article>
   )
 }
@@ -98,9 +99,12 @@ function ArtistCard({ artist, onOpen }) {
 }
 
 export default function Home() {
+  const { email, logout, token } = useAuth()
   const [tracks, setTracks] = useState([])
   const [artists, setArtists] = useState([])
-  const [history, setHistory] = useState(readHistory)
+  const [history, setHistory] = useState(() => readHistory(email))
+  const [recommendationResult, setRecommendationResult] = useState(null)
+  const [recommendationRefresh, setRecommendationRefresh] = useState(0)
   const [search, setSearch] = useState("")
   const [searchResults, setSearchResults] = useState({ tracks: [], artists: [] })
   const [searchBusy, setSearchBusy] = useState(false)
@@ -114,8 +118,10 @@ export default function Home() {
   const searchBoxRef = useRef(null)
   const { sidebarOpen, sidebarRef, triggerRef, openSidebar, closeSidebar } = useMobileSidebar()
   const navigate = useNavigate()
-  const { email, logout } = useAuth()
-  const { setAudioUrl, setCurrentArtist, setCurrentSongTitle } = useMusic()
+  const { stopPlayback } = useMusic()
+  const recommendationKey = `${token}:${recommendationRefresh}`
+  const recommendations = recommendationResult?.key === recommendationKey ? recommendationResult.tracks : []
+  const recommendationsLoading = loading || recommendationResult?.key !== recommendationKey
 
   useEffect(() => {
     let active = true
@@ -150,6 +156,16 @@ export default function Home() {
       })
     return () => { active = false }
   }, [])
+
+  useEffect(() => {
+    if (!token || loading) return undefined
+    const controller = new AbortController()
+    fetch(`${API_BASE_URL}/recommendations?limit=12`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
+      .then(response => { if (!response.ok) throw new Error("Recommendations unavailable"); return response.json() })
+      .then(data => { if (!controller.signal.aborted) setRecommendationResult({ key: recommendationKey, tracks: Array.isArray(data.tracks) ? data.tracks : [], error: false }) })
+      .catch(error => { if (error.name !== "AbortError") setRecommendationResult({ key: recommendationKey, tracks: [], error: true }) })
+    return () => controller.abort()
+  }, [token, loading, recommendationKey])
 
   useEffect(() => {
     const query = search.trim()
@@ -216,7 +232,7 @@ export default function Home() {
     const key = `${item.kind}:${item.id || item.title || item.name}`
     const next = [item, ...history.filter(saved => `${saved.kind}:${saved.id || saved.title || saved.name}` !== key)].slice(0, 10)
     setHistory(next)
-    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(next)) } catch { /* Recent history is optional. */ }
+    try { localStorage.setItem(`${HISTORY_KEY}:${email}`, JSON.stringify(next)) } catch { /* Recent history is optional. */ }
   }
 
   const openArtist = artist => {
@@ -234,9 +250,9 @@ export default function Home() {
       bio: "",
       image: track.artist?.image || track.image,
     }
-    remember({ kind: "track", id: track.id || `${artist.name}:${track.title}`, title: track.title, name: track.title, image: track.image, artist })
+    remember({ kind: "track", duration: track.duration, id: track.id || `${artist.name}:${track.title}`, title: track.title, name: track.title, image: track.image, artist })
     setSearchOpen(false)
-    navigate("/player", { state: { artist, song: { id: track.id, title: track.title, duration: track.duration } } })
+    navigate("/player", { state: { artist, song: { ...track, id: track.id, title: track.title, duration: track.duration }, queue: track.recommendation_kind ? recommendations : tracks } })
   }
 
   const handleSuggestion = result => result.kind === "track" ? playTrack(result.item) : openArtist(result.item)
@@ -268,9 +284,7 @@ export default function Home() {
   }
 
   const handleLogout = () => {
-    setAudioUrl("")
-    setCurrentArtist(null)
-    setCurrentSongTitle("")
+    stopPlayback()
     logout()
     navigate("/")
   }
@@ -357,19 +371,19 @@ export default function Home() {
               {searchUnavailable && suggestionItems.length > 0 && <div className="search-dropdown-status">Showing loaded music. Live search is temporarily unavailable.</div>}
               {suggestionItems.length > 0 && <>
                 {searchResults.tracks.length > 0 && <div className="search-group-label">SONGS</div>}
-                {searchResults.tracks.slice(0, 5).map((track, index) => <button key={`track-${track.id}`} className={`search-result ${activeSuggestion === index ? "active" : ""}`} role="option" aria-selected={activeSuggestion === index} onMouseEnter={() => setActiveSuggestion(index)} onMouseDown={event => { event.preventDefault(); playTrack(track) }}>
+                {searchResults.tracks.slice(0, 5).map((track, index) => <button key={`track-${track.id}`} className={`search-result ${activeSuggestion === index ? "active" : ""}`} role="option" aria-selected={activeSuggestion === index} onMouseEnter={() => setActiveSuggestion(index)} onClick={() => playTrack(track)}>
                   <img src={track.image || track.artist?.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
                   <span className="result-copy"><strong>{track.title}</strong><small>Song · {track.artist?.name}</small></span><PlayIcon />
                 </button>)}
                 {searchResults.artists.length > 0 && <div className="search-group-label">ARTISTS</div>}
                 {searchResults.artists.slice(0, 5).map((artist, index) => {
                   const resultIndex = Math.min(searchResults.tracks.length, 5) + index
-                  return <button key={`artist-${artist.id}`} className={`search-result ${activeSuggestion === resultIndex ? "active" : ""}`} role="option" aria-selected={activeSuggestion === resultIndex} onMouseEnter={() => setActiveSuggestion(resultIndex)} onMouseDown={event => { event.preventDefault(); openArtist(artist) }}>
+                  return <button key={`artist-${artist.id}`} className={`search-result ${activeSuggestion === resultIndex ? "active" : ""}`} role="option" aria-selected={activeSuggestion === resultIndex} onMouseEnter={() => setActiveSuggestion(resultIndex)} onClick={() => openArtist(artist)}>
                     <img className="result-artist-image" src={artist.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
                     <span className="result-copy"><strong>{artist.name}</strong><small>Artist</small></span>
                   </button>
                 })}
-                <button className="show-search-results" onMouseDown={event => { event.preventDefault(); setSearchSubmitted(true); setSearchOpen(false) }}>Show all results for “{search.trim()}” <span>→</span></button>
+                <button className="show-search-results" onClick={() => { setSearchSubmitted(true); setSearchOpen(false) }}>Show all results for “{search.trim()}” <span>→</span></button>
               </>}
               {!searchBusy && !suggestionItems.length && <div className="search-dropdown-status">{searchUnavailable ? "Search service is unavailable. Check that the API is running." : "No matches found. Press Enter to search again."}</div>}
             </div>}
@@ -406,7 +420,13 @@ export default function Home() {
                 </div>
               </section>
 
-              {history.length > 0 && <section id="home-recent" className="home-section"><div className="home-section-heading"><div><span className="home-eyebrow">PICK UP WHERE YOU LEFT OFF</span><h2>Recently played</h2></div><button className="clear-history-button" onClick={() => { setHistory([]); try { localStorage.removeItem(HISTORY_KEY) } catch { /* Recent history is optional. */ } }}>CLEAR HISTORY</button></div><div className="home-track-grid recent-grid">
+              <section className="home-section" id="home-recommendations" aria-labelledby="recommendation-title">
+                <div className="home-section-heading"><div><span className="home-eyebrow">FAMILIAR SOUNDS. FRESH FINDS.</span><h2 id="recommendation-title">Made for your listening</h2></div><button className="clear-history-button" disabled={recommendationsLoading} onClick={() => setRecommendationRefresh(value => value + 1)}>REFRESH PICKS</button></div>
+                <p className="recommendation-intro">A mix of artists you enjoy and new tracks to explore. Listening, saving favorites, and skipping songs helps shape your next picks.</p>
+                {recommendationsLoading ? <p className="home-empty-state">Finding your next favorites…</p> : recommendations.length ? <div className="home-track-grid">{recommendations.map((track, index) => <TrackCard key={`recommended-${track.id}`} track={track} index={index} onPlay={playTrack} />)}</div> : <p className="home-empty-state">{recommendationResult?.error ? "Your picks are temporarily unavailable. Try again soon." : "Keep listening to shape your picks. Fresh matches will appear as your catalog grows."}</p>}
+              </section>
+
+              {history.length > 0 && <section id="home-recent" className="home-section"><div className="home-section-heading"><div><span className="home-eyebrow">PICK UP WHERE YOU LEFT OFF</span><h2>Recently played</h2></div><button className="clear-history-button" onClick={() => { setHistory([]); try { localStorage.removeItem(`${HISTORY_KEY}:${email}`) } catch { /* Recent history is optional. */ } }}>CLEAR HISTORY</button></div><div className="home-track-grid recent-grid">
                 {history.slice(0, 4).map((item, index) => item.kind === "track"
                   ? <TrackCard key={`recent-${item.id}`} track={{ ...item, artist: item.artist }} index={index} onPlay={playTrack} />
                   : <ArtistCard key={`recent-${item.id}`} artist={item.artist || item} onOpen={openArtist} />)}

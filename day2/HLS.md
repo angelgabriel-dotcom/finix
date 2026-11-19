@@ -54,3 +54,19 @@ After starting a track from an artist list, the client resolves only the next di
 - If using R2, upload completes before the package pointer is updated. The API still needs the pointer metadata and the public media domain must serve the same track/version path.
 - Track `click_to_first_audio`, `manifest_ms`, `first_segment_ms`, and rebuffer ratio at p50/p95. Compare 3, 4, and 6 second segments on real mobile networks before changing the default.
 - HLS does not remove source lookup latency for tracks without a packaged asset. It only makes delivery fast after a manifest is available.
+
+## Audio features for radio
+
+Packaging an authorized local master measures loudness and estimates tempo only when the onset envelope is clearly periodic. Steady tones, silence, and uncertain estimates have no BPM. Loudness is an energy proxy; it is not an inferred emotional mood.
+
+Supply verified catalog features where available:
+
+```sh
+python3 media_ingest.py DEEZER_TRACK_ID /srv/licensed-audio/track.m4a \
+  --rights-reference "catalog-license-2026-042" \
+  --bpm 120 --energy 0.55 --mood upbeat --genre Pop
+```
+
+`--bpm` overrides the measured tempo, `--energy` overrides measured loudness energy, and `--genre` can be repeated. Mood is a catalog tag supplied by the owner. `--no-analysis` disables measurement. Features are saved with the atomic `current.json` pointer and used by radio; they do not change the immutable audio version.
+
+Fly sets `FINIX_HLS_DIR=/data/hls` so packages and their pointers survive image replacement. Keep this directory on the same persistent volume for both ingestion and serving. R2 delivery also needs the pointer metadata on the API's persistent storage. The built-in `hls-demo-001` remains an image asset for diagnostics; it is separate from newly ingested persistent packages.

@@ -7,5 +7,6 @@ auth.sqlite3
 auth.sqlite3-shm
 auth.sqlite3-wal
 users.json
+listening.sqlite3*
 password_logins.txt*
 media/hls/

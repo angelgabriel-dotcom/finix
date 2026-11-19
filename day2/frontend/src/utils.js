@@ -1,9 +1,9 @@
 export function extractArtistAndTitle(rawTitle, fallbackArtist) {
-  let title = rawTitle
-  let artist = fallbackArtist
+  let title = String(rawTitle || "").trim()
+  let artist = String(fallbackArtist || "").trim()
 
   const dashIndex = title.indexOf(" - ")
-  if (dashIndex !== -1) {
+  if (!artist && dashIndex !== -1) {
     const artistPart = title.slice(0, dashIndex)
     const firstArtist = artistPart.split(",")[0].trim()
     if (firstArtist) {
@@ -12,13 +12,13 @@ export function extractArtistAndTitle(rawTitle, fallbackArtist) {
     title = title.slice(dashIndex + 3)
   }
 
-  title = title.replace(/\([^)]*\)/g, "")
-  title = title.replace(/\[[^\]]*\]/g, "")
-  title = title.replace(/\b(feat\.?|ft\.?|featuring)\s+.*/gi, "")
-  title = title.replace(/\bwith\s+.*/gi, "")
-
-  const artistRegex = new RegExp(artist.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi")
-  title = title.replace(artistRegex, "")
+  if (artist) {
+    const escapedArtist = artist.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
+    title = title.replace(new RegExp(`^${escapedArtist}\\s+-\\s+`, "i"), "")
+  }
+  // Remove provider decorations and credits, preserving words in the song title.
+  title = title.replace(/\s*[([](?:official\s+)?(?:audio|video|music video|lyrics?|visualizer|feat\.?\s+[^)\]]+|ft\.?\s+[^)\]]+)[)\]]\s*/gi, " ")
+  title = title.replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i, "")
 
   title = title
     .replace(/\s{2,}/g, " ")

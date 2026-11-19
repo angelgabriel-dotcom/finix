@@ -1,37 +1,22 @@
 /* eslint-disable react-refresh/only-export-components */
-import { createContext, useCallback, useContext, useRef, useState } from "react"
+import { createContext, useContext, useEffect, useState, useSyncExternalStore } from "react"
+import { useAuth } from "./auth_context"
+import { PlaybackController } from "./playback_controller"
 
-const MusicContext = createContext()
-
+const MusicContext = createContext(null)
 export function MusicProvider({ children }) {
-  const [currentArtist, setCurrentArtist] = useState(null)
-  const [audioUrl, setAudioUrlState] = useState("")
-  const [audioSourceType, setAudioSourceType] = useState("progressive")
-  const [currentSongTitle, setCurrentSongTitle] = useState("")
-  const [playbackError, setPlaybackError] = useState("")
-  const [playbackNotice, setPlaybackNotice] = useState("")
-  const [playbackQueue, setPlaybackQueue] = useState([])
-  const [queueIndex, setQueueIndex] = useState(-1)
-  const playbackRef = useRef({ time: 0, playing: false })
-  const setAudioUrl = useCallback((url, type = "progressive") => {
-    if (!url) playbackRef.current = { time: 0, playing: false }
-    setAudioUrlState(url)
-    setAudioSourceType(url ? type : "progressive")
-  }, [])
-
-  return (
-    <MusicContext.Provider value={{
-      currentArtist, setCurrentArtist,
-      audioUrl, setAudioUrl, audioSourceType,
-      currentSongTitle, setCurrentSongTitle,
-      playbackError, setPlaybackError, playbackNotice, setPlaybackNotice, playbackRef,
-      playbackQueue, setPlaybackQueue, queueIndex, setQueueIndex
-    }}>
-      {children}
-    </MusicContext.Provider>
-  )
+  const { token, email } = useAuth()
+  const [controller] = useState(() => {
+    let storage
+    try { storage = window.localStorage } catch { /* Storage is optional. */ }
+    return new PlaybackController({ storage })
+  })
+  const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
+  useEffect(() => { controller.setToken(token, email) }, [controller, token, email])
+  return <MusicContext.Provider value={{ ...state, controller,
+    currentArtist: state.currentTrack?.artist, currentSongTitle: state.currentTrack?.title || "",
+    playTrack: controller.playTrack, nextTrack: controller.nextTrack, previousTrack: controller.previousTrack,
+    stopPlayback: controller.stop, setQueue: controller.setQueue,
+  }}>{children}</MusicContext.Provider>
 }
-
-export function useMusic() {
-  return useContext(MusicContext)
-}
+export function useMusic() { return useContext(MusicContext) }

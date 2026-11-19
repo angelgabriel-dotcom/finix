@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from project_env import load_project_env
+from audio_features import analyze_audio
 
 load_project_env()
 
@@ -108,6 +109,12 @@ def package_track(
     rights_reference: str,
     root: Path,
     segment_seconds: float = 4.0,
+    *,
+    bpm: float | None = None,
+    energy: float | None = None,
+    mood: str = "",
+    genres: list[str] | None = None,
+    analyze: bool = True,
 ) -> dict:
     source = source.expanduser().resolve(strict=True)
     if not source.is_file():
@@ -125,6 +132,12 @@ def package_track(
         raise ValueError("Replace the example with a real license or ownership reference")
     if not 2.0 <= segment_seconds <= 10.0:
         raise ValueError("Segment duration must be between 2 and 10 seconds")
+    if bpm is not None and not 30 <= bpm <= 300:
+        raise ValueError("BPM must be between 30 and 300")
+    if energy is not None and not 0 <= energy <= 1:
+        raise ValueError("Energy must be between 0 and 1")
+    if len(mood) > 80 or any(len(genre) > 100 for genre in (genres or [])):
+        raise ValueError("Mood or genre tag is too long")
 
     root = root.expanduser().resolve()
     track_root = root / track_id
@@ -160,6 +173,11 @@ def package_track(
 
     validate_package(version_dir)
     storage = upload_version(version_dir, track_id, version)
+    features = analyze_audio(source) if analyze else {}
+    if bpm is not None: features.update(bpm=bpm, tempo_confidence=1, tempo_source="catalog")
+    if energy is not None: features["energy"] = energy
+    if mood.strip(): features["mood"] = mood.strip().casefold()
+    if genres: features["genres"] = [genre.strip() for genre in genres if genre.strip()][:20]
     pointer = {
         "track_id": track_id,
         "version": version,
@@ -169,6 +187,7 @@ def package_track(
         "storage": storage,
         "segment_seconds": segment_seconds,
         "packaged_at": datetime.now(timezone.utc).isoformat(),
+        "features": features,
     }
     pointer_path = track_root / "current.json"
     fd, temporary_pointer = tempfile.mkstemp(prefix=".current-", dir=track_root)
@@ -192,11 +211,17 @@ def main() -> None:
     parser.add_argument("source", type=Path, help="Local, authorized audio master")
     parser.add_argument("--rights-reference", required=True, help="License ID, contract, or ownership record")
     parser.add_argument("--segment-seconds", type=float, default=4.0)
+    parser.add_argument("--bpm", type=float, help="Verified catalog tempo; overrides the measured estimate")
+    parser.add_argument("--energy", type=float, help="Catalog energy from 0 to 1; otherwise uses measured loudness")
+    parser.add_argument("--mood", default="", help="Catalog mood tag, such as calm or upbeat")
+    parser.add_argument("--genre", action="append", default=[], help="Catalog genre; repeat for multiple genres")
+    parser.add_argument("--no-analysis", action="store_true", help="Skip local audio feature analysis")
     default_root = os.environ.get("FINIX_HLS_DIR", str(Path(__file__).with_name("media") / "hls"))
     parser.add_argument("--root", type=Path, default=Path(default_root))
     args = parser.parse_args()
     result = package_track(
-        args.source, args.track_id, args.rights_reference, args.root, args.segment_seconds
+        args.source, args.track_id, args.rights_reference, args.root, args.segment_seconds,
+        bpm=args.bpm, energy=args.energy, mood=args.mood, genres=args.genre, analyze=not args.no_analysis,
     )
     print(json.dumps(result, indent=2))
 

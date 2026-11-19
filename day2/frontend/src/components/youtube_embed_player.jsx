@@ -1,4 +1,4 @@
-import { useEffect, useRef } from "react"
+import { useEffect, useImperativeHandle, useRef } from "react"
 
 let youtubeApiPromise
 
@@ -37,6 +37,7 @@ function loadYouTubeApi() {
 }
 
 export default function YouTubeEmbedPlayer({
+  ref,
   videoId,
   onReady,
   onPlaying,
@@ -46,6 +47,12 @@ export default function YouTubeEmbedPlayer({
   onError,
 }) {
   const hostRef = useRef(null)
+  const playerRef = useRef(null)
+  useImperativeHandle(ref, () => ({
+    play: () => playerRef.current?.playVideo(),
+    pause: () => playerRef.current?.pauseVideo(),
+    seek: time => playerRef.current?.seekTo(time, true),
+  }), [])
   const callbacksRef = useRef({})
 
   useEffect(() => {
@@ -64,7 +71,7 @@ export default function YouTubeEmbedPlayer({
     const reportProgress = () => {
       if (!player?.getCurrentTime) return
       const currentTime = Number(player.getCurrentTime())
-      if (Number.isFinite(currentTime)) callbacksRef.current.onTimeUpdate?.(currentTime)
+      if (Number.isFinite(currentTime)) callbacksRef.current.onTimeUpdate?.(currentTime, Number(player.getDuration?.()))
     }
 
     loadYouTubeApi()
@@ -75,7 +82,7 @@ export default function YouTubeEmbedPlayer({
           height: "100%",
           videoId,
           playerVars: {
-            autoplay: 1,
+            autoplay: 0,
             controls: 1,
             playsinline: 1,
             rel: 0,
@@ -85,7 +92,6 @@ export default function YouTubeEmbedPlayer({
             onReady: event => {
               if (cancelled) return
               callbacksRef.current.onReady?.(event.target)
-              event.target.playVideo()
             },
             onStateChange: event => {
               if (cancelled) return
@@ -112,6 +118,7 @@ export default function YouTubeEmbedPlayer({
             },
           },
         })
+        playerRef.current = player
       })
       .catch(error => {
         if (!cancelled) callbacksRef.current.onError?.(error)
@@ -119,6 +126,7 @@ export default function YouTubeEmbedPlayer({
 
     return () => {
       cancelled = true
+      playerRef.current = null
       stopProgress()
       if (player?.destroy) {
         try {

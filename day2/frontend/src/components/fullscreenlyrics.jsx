@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react"
+import { useEffect, useRef, useState } from "react"
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion"
 import { getColorSync } from "colorthief"
 import { useLyricsAutoScroll } from "./use_lyrics_auto_scroll"
@@ -13,6 +13,7 @@ export default function FullScreenLyrics({
   activeLine
 }) {
   const [canvasColor, setCanvasColor] = useState("197, 243, 106")
+  const dialogRef = useRef(null)
   const reduceMotion = useReducedMotion()
   const {
     activeLineRef,
@@ -58,14 +59,24 @@ export default function FullScreenLyrics({
   useEffect(() => {
     if (!isOpen) return undefined
     const previousOverflow = document.body.style.overflow
+    const previousFocus = document.activeElement
+    const focusFrame = window.requestAnimationFrame(() => dialogRef.current?.querySelector("button")?.focus())
     const closeOnEscape = event => {
-      if (event.key === "Escape") onClose()
+      if (event.key === "Escape") { event.preventDefault(); onClose() }
+      if (event.key !== "Tab") return
+      const targets = [...(dialogRef.current?.querySelectorAll("button, a[href], [tabindex='0']") || [])].filter(element => element.getClientRects().length)
+      const first = targets[0]
+      const last = targets[targets.length - 1]
+      if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus() }
+      else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus() }
     }
     document.body.style.overflow = "hidden"
     window.addEventListener("keydown", closeOnEscape)
     return () => {
       document.body.style.overflow = previousOverflow
+      window.cancelAnimationFrame(focusFrame)
       window.removeEventListener("keydown", closeOnEscape)
+      previousFocus?.focus?.()
     }
   }, [isOpen, onClose])
 
@@ -74,6 +85,7 @@ export default function FullScreenLyrics({
       {isOpen && (
         <motion.div
           id="fullscreen-lyrics"
+          ref={dialogRef}
           className="fullscreen-lyrics"
           role="dialog"
           aria-modal="true"

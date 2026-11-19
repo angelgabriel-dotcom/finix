@@ -6,8 +6,9 @@ import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "
 import { useMobileSidebar } from "../components/use_mobile_sidebar"
 import "./Discover.css"
 
-const categories = ["All", "Artists", "Songs", "Trending", "New voices", "Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"]
+const categories = ["All", "Artists", "Songs", "Trending", "Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"]
 const TRACKS_PER_PAGE = 8
+const genreCategories = ["Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"]
 
 function formatDuration(seconds) {
   const duration = Number(seconds)
@@ -69,12 +70,13 @@ export default function Discover() {
   const [trackError, setTrackError] = useState(false)
   const searchBoxRef = useRef(null)
   const { sidebarOpen, sidebarRef, triggerRef, openSidebar, closeSidebar } = useMobileSidebar()
+  const chartCategory = genreCategories.includes(activeCategory) ? activeCategory : "All"
   const navigate = useNavigate()
   const { isAuthenticated } = useAuth()
 
   useEffect(() => {
     let alive = true
-    fetch(`${API_BASE_URL}/discover-tracks`)
+    fetch(`${API_BASE_URL}/discover-tracks?${new URLSearchParams({ category: chartCategory })}`)
       .then(response => {
         if (!response.ok) throw new Error("Could not load chart tracks")
         return response.json()
@@ -102,7 +104,7 @@ export default function Discover() {
         setTrackError(true)
       })
     return () => { alive = false }
-  }, [])
+  }, [chartCategory])
 
   useEffect(() => {
     if (artists.length < 2) return undefined
@@ -316,7 +318,7 @@ export default function Discover() {
                 role="option"
                 aria-selected={activeSuggestion === index}
                 onMouseEnter={() => setActiveSuggestion(index)}
-                onMouseDown={event => { event.preventDefault(); openTrack(track) }}
+                onClick={() => openTrack(track)}
               >
                 <img src={track.image || track.artist?.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
                 <span><strong>{track.title}</strong><small>Song · {track.artist?.name}</small></span>
@@ -331,7 +333,7 @@ export default function Discover() {
                   role="option"
                   aria-selected={activeSuggestion === resultIndex}
                   onMouseEnter={() => setActiveSuggestion(resultIndex)}
-                  onMouseDown={event => { event.preventDefault(); openArtist(artist) }}
+                  onClick={() => openArtist(artist)}
                 >
                   <img className="discover-search-artist-image" src={artist.image} alt="" onError={event => { event.currentTarget.style.display = "none" }} />
                   <span><strong>{artist.name}</strong><small>Artist</small></span>
@@ -361,6 +363,9 @@ export default function Discover() {
           <nav className="discover-categories" aria-label="Browse music categories">
             {categories.map(category => <button key={category} className={activeCategory === category ? "active" : ""} onClick={() => {
               setActiveCategory(category)
+              setPage(1)
+              setActiveArtist(0)
+              if ((genreCategories.includes(category) ? category : "All") !== chartCategory) { setTracks([]); setArtists([]); setLoadingTracks(true); setLoadingArtists(true) }
               if (category === "Artists") document.getElementById("artists")?.scrollIntoView({ behavior: "smooth" })
               if (["Songs", "Trending"].includes(category)) document.getElementById("trending")?.scrollIntoView({ behavior: "smooth" })
             }}>{category}</button>)}
@@ -372,15 +377,15 @@ export default function Discover() {
             {!loadingTracks && pageTracks.length > 0 && <>
               <div className="track-grid">
                 {pageTracks.map((track, index) => <article className="track-card" key={`${track.id}-${track.artist.name}`}>
-                  <button className="track-art" onClick={goToMusic} aria-label={`Sign in to play ${track.title}`}>
+                  <button className="track-art" onClick={() => openTrack(track)} aria-label={`Play ${track.title}`}>
                     <img src={track.image || track.artist.image} alt="" loading="lazy" onError={event => { event.currentTarget.style.display = "none" }} />
                     <span className="track-play"><PlayIcon /><span>PLAY</span></span>
                     <span className="track-rank">{String((page - 1) * TRACKS_PER_PAGE + index + 1).padStart(2, "0")}</span>
                     {formatDuration(track.duration) && <span className="track-duration">{formatDuration(track.duration)}</span>}
                   </button>
-                  <button className="track-name" onClick={goToMusic} title={track.title}>{track.title}</button>
+                  <button className="track-name" onClick={() => openTrack(track)} title={track.title}>{track.title}</button>
                   <span className="track-artist">{track.artist.name}</span>
-                  <button className="track-card-more" onClick={goToMusic} aria-label={`Sign in to listen to ${track.title}`}>•••</button>
+                  <button className="track-card-more" onClick={() => openArtist(track.artist)} aria-label={`Explore ${track.artist.name}`}>•••</button>
                 </article>)}
               </div>
               {pageCount > 1 && <nav className="pagination" aria-label="Song pages">

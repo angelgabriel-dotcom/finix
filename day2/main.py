@@ -10,6 +10,7 @@ import threading
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
+from typing import Literal
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -22,6 +23,9 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+from listening_store import record_event
+from recommendations import provider_track, recommendations_for
 
 from project_env import load_project_env
 
@@ -65,7 +69,14 @@ app.add_middleware(
 _stream_url_cache: dict[str, tuple[float, str, str]] = {}
 _stream_url_cache_lock = threading.Lock()
 _STREAM_URL_TTL = 240
-HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", Path(__file__).with_name("media") / "hls")).expanduser()
+BUILTIN_HLS_ROOT = Path(__file__).with_name("media") / "hls"
+HLS_ROOT = Path(os.environ.get("FINIX_HLS_DIR", BUILTIN_HLS_ROOT)).expanduser()
+
+def hls_track_root(track_id: str) -> Path:
+    if track_id == "hls-demo-001" and not (HLS_ROOT / track_id / "current.json").is_file():
+        return BUILTIN_HLS_ROOT
+    return HLS_ROOT
+
 HLS_PUBLIC_BASE_URL = os.environ.get("FINIX_HLS_PUBLIC_BASE_URL", "").rstrip("/")
 YOUTUBE_DATA_API_KEY = (
     os.environ.get("YOUTUBE_DATA_API_KEY") or os.environ.get("YOUTUBE_API_KEY") or ""
@@ -542,13 +553,14 @@ async def resolve_track(
         raise HTTPException(status_code=400, detail="Invalid track id")
 
     if track_id:
-        pointer_path = HLS_ROOT / track_id / "current.json"
+        package_root = hls_track_root(track_id)
+        pointer_path = package_root / track_id / "current.json"
         try:
             pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
             version = pointer.get("version", "")
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", version):
                 raise ValueError("Invalid HLS package version")
-            manifest = HLS_ROOT / track_id / version / "index.m3u8"
+            manifest = package_root / track_id / version / "index.m3u8"
             storage = pointer.get("storage", "local")
             if storage not in {"local", "r2"}:
                 raise ValueError("Invalid HLS storage type")
@@ -647,9 +659,10 @@ async def hls_media_asset(track_id: str, version: str, asset_name: str):
         raise HTTPException(status_code=404, detail="Media asset not found")
     if asset_name not in {"index.m3u8", "init.mp4"} and not re.fullmatch(r"segment_\d{5}\.m4s", asset_name):
         raise HTTPException(status_code=404, detail="Media asset not found")
-    asset_path = (HLS_ROOT / track_id / version / asset_name).resolve()
+    package_root = hls_track_root(track_id)
+    asset_path = (package_root / track_id / version / asset_name).resolve()
     try:
-        asset_path.relative_to(HLS_ROOT.resolve())
+        asset_path.relative_to(package_root.resolve())
     except ValueError as exc:
         raise HTTPException(status_code=404, detail="Media asset not found") from exc
     if not asset_path.is_file():
@@ -667,61 +680,53 @@ async def hls_media_asset(track_id: str, version: str, asset_name: str):
     )
 
 
-_discover_tracks_cache = []
-_discover_tracks_cached_at = 0.0
+_discover_tracks_cache = {}
+_discover_tracks_cached_at = {}
+_genre_cache = (0.0, [])
+_GENRE_NAMES = {
+    "Afrosounds": {"african music", "afro", "afrobeats"},
+    "Hip-Hop/Rap": {"rap/hip hop", "rap/hip-hop", "hip-hop", "hip hop"},
+    "R&B": {"r&b", "rnb"}, "Gospel": {"christian", "gospel", "christian & gospel"}, "Pop": {"pop"},
+}
 
 
 def _deezer_track(song: dict) -> dict:
-    artist = song.get("artist") or {}
-    album = song.get("album") or {}
-    return {
-        "id": str(song.get("id", "")),
-        "title": song.get("title", "Untitled track"),
-        "duration": song.get("duration", 0),
-        "preview": song.get("preview", ""),
-        "artist": {
-            "id": str(artist.get("id", "")),
-            "name": artist.get("name", "Unknown artist"),
-            "image": artist.get("picture_xl")
-                or artist.get("picture_big")
-                or artist.get("picture_medium", ""),
-        },
-        "image": album.get("cover_xl")
-            or album.get("cover_big")
-            or album.get("cover_medium", ""),
-    }
+    return provider_track(song)
 
 
 @app.get("/discover-tracks")
-async def discover_tracks(request: Request):
-    """Return cached chart tracks without running a YouTube search per artist."""
+async def discover_tracks(request: Request, category: Literal["All", "Afrosounds", "Hip-Hop/Rap", "R&B", "Gospel", "Pop"] = "All"):
+    """Return actual genre charts, with indexed genre metadata as the offline fallback."""
     _enforce_rate_limit(request, "discover-tracks", 120, 60)
-    global _discover_tracks_cache, _discover_tracks_cached_at
-    if _discover_tracks_cache and time.monotonic() - _discover_tracks_cached_at < 300:
-        return _discover_tracks_cache
-
+    global _genre_cache
+    if _discover_tracks_cache.get(category) and time.monotonic() - _discover_tracks_cached_at.get(category, 0) < 300:
+        return _discover_tracks_cache[category]
+    genre_id = "0"
     try:
         async with httpx.AsyncClient(timeout=4.0) as client:
-            response = await client.get("https://api.deezer.com/chart/0/tracks", params={"limit": 100})
+            if category != "All":
+                if time.monotonic() - _genre_cache[0] > 21600 or not _genre_cache[1]:
+                    genres = await client.get("https://api.deezer.com/genre")
+                    genres.raise_for_status()
+                    _genre_cache = (time.monotonic(), genres.json().get("data", []))
+                genre = next((item for item in _genre_cache[1] if str(item.get("name", "")).casefold() in _GENRE_NAMES[category]), None)
+                if not genre: return []
+                genre_id = str(genre["id"])
+            response = await client.get(f"https://api.deezer.com/chart/{genre_id}/tracks", params={"limit": 100})
             response.raise_for_status()
-            rows = response.json().get("data", [])
-
-        tracks = [
-            _deezer_track(song)
-            for song in rows
-            if isinstance(song, dict) and song.get("title")
-        ]
-        if not tracks:
-            tracks = catalog_tracks(100)
-        _discover_tracks_cache = tracks
-        _discover_tracks_cached_at = time.monotonic()
-        upsert_tracks(tracks)
-        return tracks
-    except (httpx.HTTPError, ValueError, TypeError):
-        if not _discover_tracks_cache:
-            _discover_tracks_cache = catalog_tracks(100)
-        _discover_tracks_cached_at = time.monotonic()
-        return _discover_tracks_cache
+            payload = response.json()
+            rows = payload.get("data", []) if isinstance(payload, dict) else []
+        tracks = [_deezer_track(song) for song in rows if isinstance(song, dict) and song.get("title")]
+        if category != "All":
+            tracks = [{**track, "genre_ids": [genre_id], "genres": [category]} for track in tracks]
+        if tracks: upsert_tracks(tracks)
+    except (httpx.HTTPError, ValueError, TypeError, KeyError):
+        tracks = _discover_tracks_cache.get(category, [])
+    if not tracks:
+        tracks = catalog_tracks(100) if category == "All" else [track for track in catalog_tracks(500) if category.casefold() in {str(value).casefold() for value in track.get("genres", [])}][:100]
+    _discover_tracks_cache[category] = tracks
+    _discover_tracks_cached_at[category] = time.monotonic()
+    return tracks
 
 
 @app.get("/music-search")
@@ -1034,9 +1039,12 @@ async def artist_profile(
                 "title": track.get("title", "Untitled track"),
                 "duration": track.get("duration", 0),
                 "preview": track.get("preview", ""),
+                "bpm": track.get("bpm"),
+                "genre_ids": [str(album["genre_id"])] if album.get("genre_id") else track.get("genre_ids", []),
                 "image": album.get("cover_medium") or album.get("cover_big") or track.get("image", ""),
                 "release_date": album.get("release_date") or track.get("release_date", ""),
                 "artist": {
+                    "id": str(artist_id),
                     "name": artist_name,
                     "image": artist_data.get("picture_medium") or (track.get("artist") or {}).get("image", ""),
                 },
@@ -1063,6 +1071,7 @@ async def artist_profile(
         trending_ids = {str(track.get("id", "")) for track in trending}
         recent_candidates = [track for track in recent if str(track.get("id", "")) not in trending_ids]
         recent = _profile_picks(recent_candidates, 10, recent_excluded)
+        upsert_tracks([profile_track(track) for track in [*all_top_tracks, *recent]])
         return {
             "artist": {
                 "id": str(artist_data.get("id", artist_id)),
@@ -1254,6 +1263,45 @@ async def get_lyrics(
         oldest_key = min(_lyrics_cache, key=lambda cache_key: _lyrics_cache[cache_key][0])
         _lyrics_cache.pop(oldest_key, None)
     return result
+
+
+class ListeningEvent(BaseModel):
+    track_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    session_id: str = Field(min_length=8, max_length=100, pattern=r"^[A-Za-z0-9_-]+$")
+    event: Literal["start", "listen", "complete", "skip", "like"]
+    listened_seconds: float = Field(ge=0, le=86400, allow_inf_nan=False)
+    duration: float = Field(ge=0, le=86400, allow_inf_nan=False)
+    source_type: Literal["hls", "preview", "youtube", "progressive"]
+
+
+class RadioRequest(BaseModel):
+    seed_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    exclude: list[str] = Field(default_factory=list, max_length=200)
+    limit: int = Field(default=12, ge=1, le=30)
+
+
+@app.post("/listening-events")
+def listening_event(body: ListeningEvent, request: Request, current_user: str = Depends(get_current_user)):
+    _enforce_rate_limit(request, "listening-events", 120, 60, current_user)
+    if not catalog_track_by_id(body.track_id):
+        raise HTTPException(status_code=404, detail="Track is not indexed")
+    try:
+        accepted = record_event(current_user, body.track_id, body.session_id, body.event, body.listened_seconds, body.duration, body.source_type)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"accepted": accepted}
+
+
+@app.post("/radio")
+async def smart_radio(body: RadioRequest, request: Request, current_user: str = Depends(get_current_user)):
+    _enforce_rate_limit(request, "radio", 20, 60, current_user)
+    return await recommendations_for(current_user, seed_id=body.seed_id, exclude=body.exclude, limit=body.limit)
+
+
+@app.get("/recommendations")
+async def personalized_recommendations(request: Request, limit: int = Query(default=12, ge=1, le=30), current_user: str = Depends(get_current_user)):
+    _enforce_rate_limit(request, "recommendations", 20, 60, current_user)
+    return await recommendations_for(current_user, limit=limit)
 
 
 FRONTEND_DIST = Path(__file__).with_name("frontend") / "dist"

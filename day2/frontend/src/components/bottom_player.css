@@ -68,3 +68,23 @@
 @media (prefers-reduced-motion: reduce) {
   .lyrics-toggle, .youtube-panel-icon, .youtube-player-panel { transition: none; }
 }
+
+.player-transport { min-width: 0; width: 100%; display: grid; gap: 8px; }
+.transport-buttons { display: flex; align-items: center; justify-content: center; gap: 16px; }
+.transport-buttons button, .favorite-toggle { width: 34px; height: 34px; display: grid; place-items: center; padding: 0; border: 0; border-radius: 50%; background: transparent; color: var(--finix-text); cursor: pointer; }
+.transport-buttons button:disabled { opacity: .35; cursor: default; }
+.transport-buttons svg { width: 19px; height: 19px; fill: currentColor; }
+.transport-buttons .transport-play { width: 38px; height: 38px; background: var(--finix-accent); color: var(--finix-bg); }
+.player-timeline { display: flex; align-items: center; gap: 10px; color: var(--finix-text-muted); font-size: 10px; font-variant-numeric: tabular-nums; }
+.player-timeline input { min-width: 30px; width: 100%; height: 16px; margin: 0; accent-color: var(--finix-accent); cursor: pointer; }
+.autoplay-toggle { min-height: 36px; display: inline-flex; align-items: center; gap: 6px; padding: 0 10px; border: 1px solid var(--finix-border); border-radius: 8px; background: var(--finix-surface); color: var(--finix-text-muted); font: inherit; font-size: 10px; cursor: pointer; }
+.autoplay-toggle.active { color: var(--finix-accent); border-color: rgba(197,243,106,.35); }
+.favorite-toggle { font-size: 23px; color: var(--finix-text-secondary); }
+@media (max-width: 760px) {
+  .player-transport { grid-area: audio; }
+  .transport-buttons { gap: 26px; }
+  .player-actions { gap: 4px; }
+  .autoplay-toggle span, .lyrics-toggle span { display: none; }
+  .autoplay-toggle { font-size: 20px; padding-inline: 8px; }
+  .bottom-player { min-height: 140px; }
+}
