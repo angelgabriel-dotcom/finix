@@ -177,7 +177,7 @@ test("autoplay skips an unavailable next song without wrapping", async () => {
   await tick()
   assert.equal(await player.nextTrack({ automatic: true }), true)
   assert.equal(player.state.currentTrack.id, "available")
-  assert.equal(player.state.queueIndex, 2)
+  assert.equal(player.state.playbackQueue[player.state.queueIndex].id, "available")
 })
 
 test("a readiness event while audio is already playing does not replay it", async () => {
@@ -344,4 +344,192 @@ test("losing authentication clears a pending radio loading indicator", async () 
   finish(response({ tracks: [track("old")] }))
   await pending
   assert.equal(player.state.playbackQueue.some(track => track.id === "old"), false)
+})
+
+test("autoplay audit: a playable song after three missing tracks is reached", async () => {
+  const player = controller(url => Promise.resolve(response(url.includes("track_id=missing") ? {} : source("available"), url.includes("track_id=missing") ? 404 : 200)))
+  const queue = [track("seed"), track("missing1"), track("missing2"), track("missing3"), track("available")]
+  await player.playTrack(queue[0], { queue, index: 0 })
+  await tick()
+  assert.equal(await player.ended(), true)
+  assert.equal(player.state.currentTrack.id, "available")
+  assert.equal(player.state.playbackError, "")
+})
+
+test("autoplay audit: retry does not get trapped on the same missing songs", async () => {
+  const player = controller(url => Promise.resolve(response(url.includes("track_id=missing") ? {} : source("available"), url.includes("track_id=missing") ? 404 : 200)))
+  const queue = [track("seed"), ...Array.from({ length: 13 }, (_, index) => track(`missing${index}`)), track("available")]
+  await player.playTrack(queue[0], { queue, index: 0 })
+  await tick()
+  if (!await player.ended()) assert.equal(await player.retry(), true)
+  assert.equal(player.state.currentTrack.id, "available")
+})
+
+test("autoplay audit: pausing during radio loading stays paused", async () => {
+  let finishRadio
+  let plays = 0
+  let radioCalls = 0
+  const player = controller(url => url === "/radio" && ++radioCalls === 1 ? new Promise(resolve => { finishRadio = resolve }) : Promise.resolve(response(url === "/radio" ? { tracks: [] } : source("seed"))))
+  player.setDriver({ play: () => { plays += 1 }, pause: () => {}, seek: () => {} })
+  await player.playTrack(track("seed"), { queue: [track("seed")], index: 0 })
+  player.reportPlaying()
+  player.setAutoplay(true)
+  await tick()
+  const pending = player.ended()
+  player.pause()
+  finishRadio(response({ tracks: [track("related")] }))
+  await pending
+  player.reportReady()
+  await tick()
+  assert.equal(player.shouldPlay, false)
+  assert.equal(plays, 0)
+})
+
+test("autoplay audit: empty radio has a visible retry action instead of replaying the ended song", async () => {
+  const player = controller(url => Promise.resolve(response(url === "/radio" ? { tracks: [] } : source("seed"))))
+  await player.playTrack(track("seed"), { queue: [track("seed")], index: 0 })
+  player.setAutoplay(true)
+  await player.ensureRadio()
+  assert.equal(await player.ended(), false)
+  assert.equal(player.state.buffering, false)
+  assert.equal(player.shouldPlay, false)
+  assert.match(player.state.playbackError, /matching|radio/i)
+})
+
+test("autoplay audit: transient source errors keep the next song available for retry", async () => {
+  const requests = []
+  let unavailable = true
+  const player = controller(url => {
+    requests.push(url)
+    return Promise.resolve(response(source("next"), url.includes("track_id=next") && unavailable ? 503 : 200))
+  })
+  const queue = [track("seed"), track("next"), track("later")]
+  await player.playTrack(queue[0], { queue, index: 0 })
+  await tick()
+  requests.length = 0
+  assert.equal(await player.ended(), false)
+  assert.equal(requests.some(url => url.includes("track_id=later")), false)
+  assert.equal(player.state.playbackQueue[1].id, "next")
+  unavailable = false
+  assert.equal(await player.retry(), true)
+  assert.equal(player.state.currentTrack.id, "next")
+})
+
+test("autoplay audit: a stale play rejection cannot overwrite a newer playing song", async () => {
+  let rejectPlay
+  const player = controller(() => Promise.resolve(response(source("song"))))
+  player.setDriver({ play: () => new Promise((_resolve, reject) => { rejectPlay = reject }), pause: () => {}, seek: () => {} })
+  await player.playTrack(track("one"))
+  const pending = player.play()
+  await tick()
+  await player.playTrack(track("two"))
+  player.reportPlaying()
+  rejectPlay(new Error("Old media element was removed"))
+  await pending
+  assert.equal(player.state.playbackError, "")
+  assert.equal(player.state.playing, true)
+})
+
+test("autoplay audit: malformed YouTube URLs are rejected before a permanent spinner", async () => {
+  const player = controller(() => Promise.resolve(response({ type: "youtube", url: "https://www.youtube.com/embed/short", duration: 200 })))
+  assert.equal(await player.playTrack(track("broken")), false)
+  assert.equal(player.state.resolving, false)
+  assert.equal(player.state.buffering, false)
+})
+
+test("autoplay audit: browser autoplay denial leaves a working Play button", async () => {
+  let blocked = true
+  let plays = 0
+  const player = controller(() => Promise.resolve(response(source("one"))))
+  player.setDriver({ play: () => { plays += 1; return blocked ? Promise.reject(new DOMException("Gesture required", "NotAllowedError")) : Promise.resolve() }, pause: () => {}, seek: () => {} })
+  await player.playTrack(track("one"))
+  await player.play()
+  assert.equal(player.state.buffering, false)
+  assert.equal(player.shouldPlay, false)
+  assert.match(player.state.playbackNotice, /Tap Play/)
+  blocked = false
+  await player.toggle()
+  assert.equal(plays, 2)
+  assert.equal(player.shouldPlay, true)
+})
+
+test("search audit: the first failed search can retry the requested song", async () => {
+  let available = false
+  const player = controller(() => Promise.resolve(response(source("searched"), available ? 200 : 404)))
+  assert.equal(await player.playTrack(track("searched")), false)
+  assert.equal(player.state.currentTrack, null)
+  available = true
+  assert.equal(await player.retry(), true)
+  assert.equal(player.state.currentTrack.id, "searched")
+})
+
+test("search audit: retry targets the failed search instead of the old playing song", async () => {
+  let available = false
+  const player = controller(url => Promise.resolve(response(source(url.includes("track_id=searched") ? "searched" : "old"), url.includes("track_id=searched") && !available ? 404 : 200)))
+  await player.playTrack(track("old"))
+  assert.equal(await player.playTrack(track("searched")), false)
+  assert.equal(player.state.currentTrack.id, "old")
+  available = true
+  assert.equal(await player.retry(), true)
+  assert.equal(player.state.currentTrack.id, "searched")
+})
+
+test("search audit: a retried search route stays completed when revisited", async () => {
+  let available = false
+  const player = controller(() => Promise.resolve(response(source("searched"), available ? 200 : 404)))
+  assert.equal(await player.playNavigationTrack(track("searched"), "search-route", {}), false)
+  available = true
+  assert.equal(await player.retry(), true)
+  await player.playTrack(track("other"))
+  assert.equal(await player.playNavigationTrack(track("searched"), "search-route", {}), false)
+  assert.equal(player.state.currentTrack.id, "other")
+})
+
+test("search audit: Play resumes a failed search after the old song is paused", async () => {
+  let available = false
+  const player = controller(url => Promise.resolve(response(source("song"), url.includes("track_id=searched") && !available ? 404 : 200)))
+  await player.playTrack(track("old"))
+  player.reportPlaying()
+  assert.equal(await player.playTrack(track("searched")), false)
+  player.pause()
+  available = true
+  assert.equal(await player.play(), true)
+  assert.equal(player.state.currentTrack.id, "searched")
+})
+
+test("search audit: late readiness from the old song cannot erase a failed search", async () => {
+  let plays = 0
+  const player = controller(url => Promise.resolve(response(source("old"), url.includes("track_id=searched") ? 404 : 200)))
+  player.setDriver({ play: () => { plays += 1 }, pause: () => {}, seek: () => {} })
+  await player.playTrack(track("old"))
+  player.reportPlaying()
+  await player.playTrack(track("searched"))
+  const error = player.state.playbackError
+  player.reportReady()
+  player.reportPlaying()
+  await tick()
+  assert.equal(player.state.playbackError, error)
+  assert.equal(player.state.failedTrack.id, "searched")
+  assert.equal(plays, 0)
+})
+
+test("autoplay audit: a radio retry excludes tracks confirmed unavailable", async () => {
+  const missing = Array.from({ length: 12 }, (_, index) => track(`missing${index}`))
+  const exclusions = []
+  const player = controller((url, options) => {
+    if (url === "/radio") {
+      const excluded = JSON.parse(options.body).exclude
+      exclusions.push(excluded)
+      const fresh = missing.filter(track => !excluded.includes(track.id))
+      return Promise.resolve(response({ tracks: fresh.length ? fresh : [track("available")] }))
+    }
+    return Promise.resolve(response(source("song"), url.includes("track_id=missing") ? 404 : 200))
+  })
+  await player.playTrack(track("seed"), { queue: [track("seed")], index: 0 })
+  player.setAutoplay(true)
+  await player.ensureRadio()
+  assert.equal(await player.ended(), false)
+  assert.equal(await player.retry(), true)
+  assert.equal(player.state.currentTrack.id, "available")
+  assert.ok(exclusions.some(ids => missing.every(track => ids.includes(track.id))))
 })

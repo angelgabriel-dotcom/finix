@@ -8,7 +8,10 @@ const origin = process.env.FINIX_REVIEW_URL || 'http://127.0.0.1:4188'
 const port = process.env.FINIX_REVIEW_PORT || '9252'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const checks = []
-const youtubeMode = process.argv.includes('--youtube')
+const searchAuditMode = process.argv.includes('--search-audit')
+const autoplayAuditMode = process.argv.includes('--autoplay-audit')
+const nativeStallMode = process.argv.includes('--native-stall')
+const youtubeMode = process.argv.includes('--youtube') || searchAuditMode || autoplayAuditMode
 const recoveryMode = process.argv.includes('--recover')
 const metadataMode = process.argv.includes('--metadata')
 function prepareFixtures(root) {
@@ -37,6 +40,7 @@ async function serveFixtures() {
   const mime = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.wav': 'audio/wav', '.m3u8': 'application/vnd.apple.mpegurl', '.mp4': 'video/mp4', '.m4s': 'video/iso.segment' }
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url, origin).pathname
+    if (pathname === '/never-audio.wav') return // Deliberately leave the media request pending.
     const file = path.resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`)
     if (!file.startsWith(root + path.sep) || !['GET', 'HEAD'].includes(request.method)) { response.writeHead(404); response.end(); return }
     fs.stat(file, (error, stats) => {
@@ -76,13 +80,18 @@ async function run() {
   let nextId = 0
   const call = (method, params = {}) => new Promise((resolve, reject) => {
     const id = ++nextId
-    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)) }, 10000)
+    const timer = setTimeout(() => { pending.delete(id); reject(new Error(`CDP timeout: ${method}`)) }, 30000)
     pending.set(id, { resolve, reject, timer })
     socket.send(JSON.stringify({ id, method, params }))
   })
   const fixtureTrack = (id, artist = 'Test Artist') => ({ id: String(id), title: `Test Song ${id}`, duration: 60, image: `${origin}/favicon.svg`, artist: { id: '99', name: artist, image: `${origin}/favicon.svg` } })
   const chart = [fixtureTrack(101), fixtureTrack(102), fixtureTrack(103, 'Second Artist')]
   const radio = [fixtureTrack(201, 'Related Artist'), fixtureTrack(202, 'Fresh Artist')]
+  const searched = { ...fixtureTrack(501, 'Faouzia'), title: 'UNETHICAL' }
+  const secondSearch = { ...fixtureTrack(502, 'Faouzia'), title: 'Second search' }
+  const failedSearchIds = new Set(searchAuditMode ? ['501', '502'] : [])
+  let failArtistProfile = false
+  let stallNative = nativeStallMode
   const apiRequests = []
   const errors = []
   const injectedScripts = []
@@ -106,24 +115,39 @@ async function run() {
     const url = new URL(request.url)
     apiRequests.push(url.pathname + url.search)
     let body
+    let responseCode = 200
     if (url.pathname === '/discover-tracks') body = url.searchParams.get('category') === 'Pop' ? [fixtureTrack(401, 'Pop Artist')] : chart
     else if (url.pathname === '/artists') body = chart.map(track => track.artist)
-    else if (url.pathname === '/artist-profile') body = { artist: chart[0].artist, trending: chart.slice(0, 2), recent: [], trending_source: 'deezer' }
+    else if (url.pathname === '/artist-profile') {
+      if (failArtistProfile) { responseCode = 503; body = { detail: 'Temporary profile failure' } }
+      else body = searchAuditMode && url.searchParams.get('name') === 'Faouzia' ? { artist: searched.artist, trending: [searched, secondSearch], recent: [], trending_source: 'deezer' } : { artist: chart[0].artist, trending: chart.slice(0, 2), recent: [], trending_source: 'deezer' }
+    }
     else if (url.pathname === '/artist-bio') body = { bio: 'A deterministic test artist biography.', bio_source: '' }
     else if (url.pathname === '/resolve-track') {
       const id = url.searchParams.get('track_id')
-      if (url.searchParams.get('preview_only') === 'true') body = { type: 'preview', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
+      if (failedSearchIds.has(id) || autoplayAuditMode && ['241', '242', '243'].includes(id)) { responseCode = 404; body = { detail: 'Unavailable fixture track' } }
+      else if (stallNative && id === '101') body = { type: 'progressive', url: `${origin}/never-audio.wav`, duration: 60 }
+      else if (url.searchParams.get('preview_only') === 'true') body = { type: 'preview', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
       else if (youtubeMode) body = { type: 'youtube', url: `https://www.youtube.com/embed/testVid0${id}`, video_id: `testVid0${id}`, duration: 60 }
       else body = ['101', '201'].includes(id) ? { type: 'hls', url: `${origin}/test-hls/index.m3u8?track=${id}`, duration: 60 } : { type: 'progressive', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
     }
     else if (url.pathname === '/lyrics') body = { lyrics: 'First lyric\nSecond lyric', synced: '[00:00.00]First lyric\n[00:10.00]Second lyric', found: true }
-    else if (url.pathname === '/radio') body = { tracks: radio, matching: { tempo: false, genre: true } }
+    else if (url.pathname === '/radio') {
+      const excluded = JSON.parse(request.postData || '{}').exclude || []
+      body = { tracks: autoplayAuditMode ? (excluded.includes('244') ? [] : [241, 242, 243, 244].map(id => fixtureTrack(id))) : radio, matching: { tempo: false, genre: true } }
+    }
     else if (url.pathname === '/recommendations') body = { tracks: [fixtureTrack(301, 'Familiar Artist'), fixtureTrack(302, 'New Artist')].map((track, index) => ({ ...track, recommendation_kind: index ? 'fresh' : 'familiar' })) }
-    else if (url.pathname === '/music-search') body = { tracks: chart, artists: [chart[0].artist] }
-    else if (url.pathname === '/artist-search-live') body = [chart[0].artist]
+    else if (url.pathname === '/music-search') body = searchAuditMode ? { tracks: [url.searchParams.get('query')?.toLowerCase().includes('second') ? secondSearch : searched], artists: [searched.artist] } : { tracks: chart, artists: [chart[0].artist] }
+    else if (url.pathname === '/artist-search-live') body = [searchAuditMode ? searched.artist : chart[0].artist]
+    else if (url.pathname === '/__audit/recover') {
+      failedSearchIds.delete(url.searchParams.get('id'))
+      failArtistProfile = url.searchParams.get('profile') === 'fail'
+      stallNative = false
+      body = { ready: true }
+    }
     else if (url.pathname === '/listening-events') body = { accepted: true }
     else { await call('Fetch.continueRequest', { requestId }).catch(() => {}); return }
-    await call('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') }).catch(error => {
+    await call('Fetch.fulfillRequest', { requestId, responseCode, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') }).catch(error => {
       if (!error.message.includes('Invalid InterceptionId')) errors.push(`Fixture request failed: ${error.message}`)
     })
   })
@@ -132,8 +156,8 @@ async function run() {
     if (result.exceptionDetails) throw new Error(result.exceptionDetails.text + ': ' + (result.exceptionDetails.exception?.description || ''))
     return result.result.value
   }
-  const waitFor = async (expression, label) => {
-    for (let attempt = 0; attempt < 100; attempt += 1) { if (await evaluate(expression)) { checks.push(label); console.log(`PASS: ${label}`); return }; await sleep(100) }
+  const waitFor = async (expression, label, timeoutSeconds = 10) => {
+    for (let attempt = 0; attempt < timeoutSeconds * 10; attempt += 1) { if (await evaluate(expression)) { checks.push(label); console.log(`PASS: ${label}`); return }; await sleep(100) }
     throw new Error(`Browser condition failed: ${label}\n${await evaluate('JSON.stringify({path:location.pathname, text:document.body.innerText, events:window.__audioEvents, audio:document.getElementById("finix-audio") && {paused:document.getElementById("finix-audio").paused,time:document.getElementById("finix-audio").currentTime,src:document.getElementById("finix-audio").src,error:document.getElementById("finix-audio").error && {code:document.getElementById("finix-audio").error.code,message:document.getElementById("finix-audio").error.message}}})')}\nRequests: ${JSON.stringify(apiRequests)}`)
   }
   const click = async selector => {
@@ -146,11 +170,12 @@ async function run() {
     await call('Page.enable')
     await call('Runtime.enable')
     await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
-    const patterns = ['/discover-tracks', '/artists', '/artist-profile', '/artist-bio', '/resolve-track', '/lyrics', '/radio', '/recommendations', '/music-search', '/artist-search-live', '/listening-events'].map(path => ({ urlPattern: `${origin}${path}*`, requestStage: 'Request' }))
+    const patterns = ['/discover-tracks', '/artists', '/artist-profile', '/artist-bio', '/resolve-track', '/lyrics', '/radio', '/recommendations', '/music-search', '/artist-search-live', '/listening-events', '/__audit/recover'].map(path => ({ urlPattern: `${origin}${path}*`, requestStage: 'Request' }))
     await call('Fetch.enable', { patterns })
     await inject({ source: `(() => {
       const payload=btoa(JSON.stringify({sub:'browser@example.test',exp:Math.floor(Date.now()/1000)+86400}));
       localStorage.setItem('soundwave_auth',JSON.stringify({email:'browser@example.test',token:'test.'+payload+'.signature'}));
+      localStorage.removeItem('finix-playback:browser@example.test');
       window.__mediaHandlers={};
       if(navigator.mediaSession){const original=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);navigator.mediaSession.setActionHandler=(action,handler)=>{window.__mediaHandlers[action]=handler;return original(action,handler)}}
     })()` })
@@ -162,14 +187,20 @@ async function run() {
           this.options=options; this.videoId=options.videoId; this.time=0; this.state=states.PAUSED;
           this.frame=document.createElement('iframe'); this.frame.title='YouTube fixture'; this.frame.src='about:blank';
           host.replaceWith(this.frame); window.__ytPlayers.push(this);
-          setTimeout(()=>options.events.onReady({target:this}),0);
+          if(window.__neverReadyNext)window.__neverReadyNext=false;
+          else setTimeout(()=>options.events.onReady({target:this}),0);
         }
         getCurrentTime(){return this.time} getDuration(){return 60}
-        playVideo(){this.state=states.PLAYING; this.options.events.onStateChange({data:this.state})}
+        playVideo(){
+          if(window.__blockNextPlay){window.__blockNextPlay=false;this.options.events.onAutoplayBlocked?.({target:this});return}
+          if(window.__silentNextPlay){window.__silentNextPlay=false;return}
+          this.state=states.PLAYING; this.options.events.onStateChange({data:this.state})
+        }
         pauseVideo(){this.state=states.PAUSED; this.options.events.onStateChange({data:this.state})}
         seekTo(time){this.time=time}
         finish(){this.time=60;this.state=states.ENDED;this.options.events.onStateChange({data:this.state})}
         fail(){this.options.events.onError({data:150})}
+        stall(){this.state=states.BUFFERING;this.options.events.onStateChange({data:this.state})}
         destroy(){this.frame.remove();this.destroyed=true}
       }
       window.YT={Player,PlayerState:states};
@@ -195,7 +226,58 @@ async function run() {
     await waitFor('document.querySelectorAll(".track-art").length===1 && !document.body.innerText.includes("Finding something good")', 'Selecting the active genre again keeps its chart')
     await click('.discover-categories button:first-child')
     await waitFor('document.querySelectorAll(".track-art").length===3', 'All category restores the full chart')
+    if (searchAuditMode) {
+      await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+      await click('.discover-search input')
+      await call('Input.insertText', { text: 'Faouzia UNETHICAL' })
+      await waitFor('document.querySelector(".discover-search-result")?.textContent.includes("UNETHICAL")', 'Song search returns the requested result')
+      await click('.discover-search-result')
+      await waitFor('document.querySelector(".profile-playback-status")?.textContent.includes("UNETHICAL") && document.querySelector(".profile-playback-status button") && !document.querySelector(".bottom-player")', 'First searched-song failure shows its title and Retry without requiring an older player')
+      await evaluate('fetch("/__audit/recover?id=501")')
+      await click('.profile-playback-status button')
+      await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="UNETHICAL" && window.__ytPlayers.at(-1).state===1', 'Retry starts the initially searched song')
+      await click('.profile-brand')
+      await waitFor('Boolean(document.querySelector(".home-search input"))', 'Home search is available while playback continues')
+      await click('.home-search input')
+      await call('Input.insertText', { text: 'Faouzia Second' })
+      await waitFor('document.querySelector(".search-result")?.textContent.includes("Second search")', 'Home search returns a different requested song')
+      await click('.search-result')
+      await waitFor('document.querySelector(".profile-playback-status")?.textContent.includes("Second search") && document.querySelector(".profile-playback-status button") && document.querySelector(".player-track-copy strong")?.textContent==="UNETHICAL"', 'Failed second search keeps old playback and exposes the correct retry target')
+      await evaluate('fetch("/__audit/recover?id=502")')
+      await click('.transport-play')
+      await click('.transport-play')
+      await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Second search" && window.__ytPlayers.at(-1).state===1', 'Play resumes the failed second search instead of replaying the paused old song')
+      await click('.profile-brand')
+      await waitFor('Boolean(document.querySelector(".home-search input"))', 'Return to Home preserves the retried song')
+      await evaluate('fetch("/__audit/recover?profile=fail")')
+      await click('.home-search input')
+      await call('Input.insertText', { text: 'Faouzia' })
+      await waitFor('Boolean(document.querySelector(".result-artist-image"))', 'Artist search exposes the requested artist')
+      await click('.search-result:has(.result-artist-image)')
+      await waitFor('Boolean(document.querySelector(".profile-retry-button")) && document.querySelector(".artist-profile-hero h1")?.textContent==="Faouzia"', 'Artist lookup failure offers Retry artist instead of a disabled permanent loader')
+      await evaluate('fetch("/__audit/recover?profile=ready")')
+      await click('.profile-retry-button')
+      await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Retry artist restores its playable track list')
+      await click('.profile-play-button')
+      await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="UNETHICAL" && window.__ytPlayers.at(-1).state===1', 'Play top track works after searching and retrying an artist')
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Second search" && window.__ytPlayers.at(-1).state===1', 'Autoplay continues the searched artist queue')
+      assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth'), true)
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'search-audit'},null,2))
+      return
+    }
     await click('.track-art')
+    if (nativeStallMode) {
+      await waitFor('Boolean(document.querySelector(".player-track-copy strong"))', 'Pending media is attached to a visible player')
+      await waitFor('Boolean(document.querySelector(".player-retry")) && !document.querySelector(".player-track-copy [role=status]")?.textContent.includes("Reconnecting")', 'A media request that never responds ends with Retry instead of permanent buffering', 65)
+      await evaluate('fetch("/__audit/recover")')
+      await click('.player-retry')
+      await waitFor('document.getElementById("finix-audio")?.currentTime>0 && !document.getElementById("finix-audio").paused', 'Retry recovers a stalled native source')
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'native-stall'},null,2))
+      return
+    }
     if (metadataMode) {
       await waitFor('Boolean(document.querySelector(".artist-profile-page")) && document.getElementById("finix-audio")?.currentTime>0', 'Metadata API errors do not stop audio or blank the page')
       await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Queue is available despite missing device metadata')
@@ -208,6 +290,30 @@ async function run() {
     if (youtubeMode) {
       await waitFor('location.pathname==="/player" && window.__ytPlayers?.at(-1)?.state===1', 'YouTube source starts')
       await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Artist queue loads before completion')
+      if (autoplayAuditMode) {
+        await evaluate('window.__ytPlayers.at(-1).finish()')
+        await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Test Song 102" && window.__ytPlayers.at(-1).state===1', 'Original queue continues before radio')
+        await evaluate('window.__ytPlayers.at(-1).finish()')
+        await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Test Song 244" && window.__ytPlayers.at(-1).state===1', 'Autoplay skips three unavailable radio tracks and reaches the playable fourth')
+        await evaluate('window.__blockNextPlay=true')
+        await click('.profile-play-button')
+        await waitFor('document.querySelector(".player-track-copy [role=status]")?.textContent.includes("Tap Play") && document.querySelector(".transport-play")?.getAttribute("aria-label")==="Play"', 'YouTube autoplay denial shows a usable Play control')
+        await click('.transport-play')
+        await waitFor('window.__ytPlayers.at(-1).state===1', 'A user tap resumes blocked YouTube autoplay')
+        await evaluate('window.__neverReadyNext=true')
+        await click('.transport-buttons button[aria-label="Next track"]')
+        await waitFor('!document.querySelector(".youtube-player-panel") && document.getElementById("finix-audio")?.currentTime>0', 'A YouTube iframe that never gets ready falls back to playable audio', 30)
+        await click('.profile-play-button')
+        await waitFor('window.__ytPlayers.at(-1).state===1 && Boolean(document.querySelector(".youtube-player-panel"))', 'YouTube playback remains available after readiness fallback')
+        await evaluate('window.__ytPlayers.at(-1).stall(); window.__ytPlayers.at(-1).pauseVideo(); window.__ytPlayers.at(-1).playVideo(); window.__ytPlayers.at(-1).stall()')
+        await waitFor('!document.querySelector(".youtube-player-panel") && document.getElementById("finix-audio")?.currentTime>0', 'A repeated YouTube buffering stall recovers through audio fallback', 35)
+        await evaluate('window.__silentNextPlay=true')
+        await click('.profile-play-button')
+        await waitFor('!document.querySelector(".youtube-player-panel") && document.getElementById("finix-audio")?.currentTime>0', 'A silent YouTube play command cannot leave a permanent spinner', 35)
+        assert.deepEqual(errors, [])
+        console.log(JSON.stringify({passed:checks.length,checks,mode:'autoplay-audit'},null,2))
+        return
+      }
       await click('.profile-brand')
       await waitFor('location.pathname==="/home" && Boolean(document.querySelector(".home-dashboard"))', 'Navigation preserves the YouTube player')
       await evaluate('window.__ytPlayers.at(-1).finish()')

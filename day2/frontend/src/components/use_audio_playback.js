@@ -26,6 +26,9 @@ export function useAudioPlayback({ controller, audioRef, youtubeRef, audioUrl, a
     let lastTime = 0
     const current = () => !cancelled && controller.state.sourceRevision === sourceRevision
     const clearStall = () => { window.clearTimeout(stallTimer); stallTimer = undefined }
+    const armStall = () => {
+      if (current() && controller.shouldPlay && !stallTimer) stallTimer = window.setTimeout(() => { stallTimer = undefined; recover() }, 12000)
+    }
     switchingRef.current = true
     media.pause()
     media.removeAttribute("src")
@@ -53,13 +56,14 @@ export function useAudioPlayback({ controller, audioRef, youtubeRef, audioUrl, a
           controller.update({ resumePosition: media.currentTime || controller.state.position })
           media.load()
         }
+        armStall()
       }, 500 * 2 ** (retries - 1))
     }
     recoverRef.current = recover
     const stalled = () => {
       if (!current() || !controller.shouldPlay) return
       controller.reportBuffering()
-      if (!stallTimer) stallTimer = window.setTimeout(() => { stallTimer = undefined; recover() }, 12000)
+      armStall()
     }
     const metadata = () => {
       if (!current()) return
@@ -71,12 +75,12 @@ export function useAudioPlayback({ controller, audioRef, youtubeRef, audioUrl, a
     const ready = () => {
       if (!current() || media.ended) return
       switchingRef.current = false
-      clearStall()
       controller.reportReady({ start: media.paused })
     }
     const playing = () => { if (current()) { retries = 0; clearStall(); switchingRef.current = false; controller.reportPlaying() } }
     const pause = () => {
       if (!current() || switchingRef.current || media.ended) return
+      clearStall()
       if (media.error) controller.reportBuffering()
       else controller.reportPause()
     }
@@ -88,8 +92,9 @@ export function useAudioPlayback({ controller, audioRef, youtubeRef, audioUrl, a
     }
     const ended = () => { if (current()) { progress(); void controller.ended() } }
     const error = () => { if (current()) recover() }
-    const events = { loadedmetadata: metadata, canplay: ready, playing, pause, timeupdate: progress, ended, error, waiting: stalled, stalled }
+    const events = { loadedmetadata: metadata, canplay: ready, play: armStall, playing, pause, timeupdate: progress, ended, error, waiting: stalled, stalled }
     for (const [name, callback] of Object.entries(events)) media.addEventListener(name, callback)
+    armStall()
     if (audioSourceType === "hls" && !media.canPlayType("application/vnd.apple.mpegurl")) {
       import("hls.js").then(({ default: Hls }) => {
         if (!current()) return

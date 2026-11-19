@@ -113,7 +113,30 @@ class CoreTests(unittest.TestCase):
         with patch.object(main, "recommendations_for", new=AsyncMock(return_value={"tracks": []})) as radio:
             result = asyncio.run(main.smart_radio(body, request, "a@example.test"))
         self.assertEqual(result, {"tracks": []})
-        radio.assert_awaited_once_with("a@example.test", seed_id="seed", exclude=["old"], limit=8)
+        radio.assert_awaited_once_with("a@example.test", seed_id="seed", exclude=["old"], limit=8, record_served=False)
+
+    def test_radio_prefetch_does_not_hide_unplayed_tracks_on_retry(self):
+        search_index.upsert_tracks([song("seed", "Artist"), song("next1", "Artist"), song("next2", "Artist")])
+        body = main.RadioRequest(seed_id="seed", exclude=["seed"], limit=12)
+        request = main.Request({"type": "http", "client": ("127.0.0.1", 1), "headers": []})
+        with patch.object(recommendations, "fetch_pool", new=AsyncMock(return_value=[])):
+            first = asyncio.run(main.smart_radio(body, request, "prefetch@example.test"))
+            self.assertFalse(listening_store.profile("prefetch@example.test")["exposure"])
+            # Existing impressions from an abandoned prefetch must not starve radio.
+            listening_store.record_exposure("prefetch@example.test", [track["id"] for track in first["tracks"]])
+            retry = asyncio.run(main.smart_radio(body, request, "prefetch@example.test"))
+            queued = first["tracks"][0]["id"]
+            excluded = asyncio.run(main.smart_radio(main.RadioRequest(seed_id="seed", exclude=["seed", queued]), request, "prefetch@example.test"))
+        self.assertTrue(first["tracks"])
+        self.assertEqual([track["id"] for track in retry["tracks"]], [track["id"] for track in first["tracks"]])
+        self.assertNotIn(queued, [track["id"] for track in excluded["tracks"]])
+        self.assertEqual(set(listening_store.profile("prefetch@example.test")["exposure"]), {track["id"] for track in first["tracks"]})
+
+    def test_recommendation_cards_still_record_exposure(self):
+        search_index.upsert_tracks([song("one", "Artist"), song("two", "Artist")])
+        result = asyncio.run(recommendations.recommendations_for("cards@example.test"))
+        self.assertTrue(result["tracks"])
+        self.assertEqual(set(listening_store.profile("cards@example.test")["exposure"]), {track["id"] for track in result["tracks"]})
 
     def test_radio_fetches_seed_tempo_before_ranking(self):
         search_index.upsert_tracks([song("100", "Seed")])

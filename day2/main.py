@@ -1297,7 +1297,7 @@ def listening_event(body: ListeningEvent, request: Request, current_user: str = 
 @app.post("/radio")
 async def smart_radio(body: RadioRequest, request: Request, current_user: str = Depends(get_current_user)):
     _enforce_rate_limit(request, "radio", 20, 60, current_user)
-    return await recommendations_for(current_user, seed_id=body.seed_id, exclude=body.exclude, limit=body.limit)
+    return await recommendations_for(current_user, seed_id=body.seed_id, exclude=body.exclude, limit=body.limit, record_served=False)
 
 
 @app.get("/recommendations")

@@ -31,6 +31,7 @@ export default function BottomPlayer() {
   })
   const isYouTube = audioSourceType === "youtube"
   const isPreview = audioSourceType === "preview"
+  const playbackActive = playing || buffering && controller.shouldPlay
   const youtubeId = isYouTube ? String(audioUrl).match(/\/embed\/([A-Za-z0-9_-]{11})/)?.[1] : ""
   const lyricsKey = `${currentArtist?.name || ""}:${currentSongTitle}`
   const lyrics = lyricsResult?.key === lyricsKey ? lyricsResult.lyrics : "Finding lyrics…"
@@ -74,6 +75,7 @@ export default function BottomPlayer() {
           onPause={waiting => { if (revisionMatches()) { if (waiting) controller.reportBuffering(); else controller.reportPause() } }}
           onTimeUpdate={(time, fullDuration) => { if (revisionMatches()) controller.reportProgress(time, fullDuration) }}
           onEnded={() => { if (revisionMatches()) void controller.ended() }}
+          onAutoplayBlocked={() => { if (revisionMatches()) controller.reportAutoplayBlocked() }}
           onError={() => { if (revisionMatches()) void controller.fallback() }} />
         </div>
       </section>}
@@ -86,7 +88,7 @@ export default function BottomPlayer() {
         <div className="player-transport">
           <div className="transport-buttons">
             <button type="button" onClick={controller.previousTrack} aria-label="Previous track"><ControlIcon name="previous" /></button>
-            <button type="button" className="transport-play" onClick={controller.toggle} aria-label={playing ? "Pause" : "Play"}><ControlIcon name={playing ? "pause" : "play"} /></button>
+            <button type="button" className="transport-play" onClick={controller.toggle} aria-label={playbackActive ? "Pause" : "Play"}><ControlIcon name={playbackActive ? "pause" : "play"} /></button>
             <button type="button" onClick={() => { void controller.nextTrack() }} aria-label="Next track" disabled={resolving}><ControlIcon name="next" /></button>
           </div>
           <div className="player-timeline"><span>{timeLabel(position)}</span><input type="range" min="0" max={duration || 1} step="0.1" value={Math.min(position, duration || 1)} disabled={!audioUrl || !duration} onChange={event => controller.seek(Number(event.target.value))} aria-label="Playback position" aria-valuetext={`${timeLabel(position)} of ${timeLabel(duration)}`} /><span>{timeLabel(duration)}</span></div>

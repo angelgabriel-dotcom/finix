@@ -198,8 +198,13 @@ async def fetch_pool(seed):
     finally:
         if task.done() and _pool_inflight.get(key) is task: _pool_inflight.pop(key, None)
 
-async def recommendations_for(account, *, seed_id="", exclude=(), limit=12):
+async def recommendations_for(account, *, seed_id="", exclude=(), limit=12, record_served=True):
     user_profile = profile(account)
+    if not record_served:
+        # Radio is prefetched and its queue can be replaced after an artist search.
+        # Unheard suggestions must stay playable; queue exclusions and listening
+        # signals still prevent repeats, including across older radio sessions.
+        user_profile = {**user_profile, "exposure": {}}
     seed = catalog_track_by_id(seed_id) if seed_id else None
     if seed_id and seed is None: return {"tracks": [], "matching": {}, "message": "This track is not indexed yet."}
     if not seed:
@@ -219,6 +224,7 @@ async def recommendations_for(account, *, seed_id="", exclude=(), limit=12):
         for track in candidates:
             if track["artist"]["name"].casefold() == seed["artist"]["name"].casefold(): track["related_artist"] = True
     selected = choose_tracks(seed, candidates, user_profile, account, limit, exclude)
-    record_exposure(account, [track["id"] for track in selected])
+    if record_served:
+        record_exposure(account, [track["id"] for track in selected])
     features = hosted_features(seed) if seed else {}
     return {"tracks": selected, "matching": {"tempo": bool(features.get("bpm")), "energy": features.get("energy") is not None, "mood": bool(features.get("mood")), "genre": bool(genre_set(features))}, "message": "" if selected else "No more matching songs right now."}

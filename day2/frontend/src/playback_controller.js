@@ -6,10 +6,13 @@ export function trackKey(track) {
   return String(track?.id || `${track?.artist?.name || ""}:${track?.title || ""}`)
 }
 const initialState = {
-  currentTrack: null, audioUrl: "", audioSourceType: "progressive", sourceRevision: 0,
+  currentTrack: null, pendingTrack: null, failedTrack: null, audioUrl: "", audioSourceType: "progressive", sourceRevision: 0,
   playbackQueue: [], queueIndex: -1, radioStartIndex: null, playbackError: "", playbackNotice: "",
   playing: false, buffering: false, resolving: false, position: 0, duration: 0,
   favorited: false, autoplay: true, radioLoading: false, radioError: "", resumePosition: 0,
+}
+function lookupError(message, code = "unavailable") {
+  return Object.assign(new Error(message), { code })
 }
 
 export class PlaybackController {
@@ -25,6 +28,7 @@ export class PlaybackController {
     this.listeners = new Set()
     this.generation = 0
     this.sourceCache = new Map()
+    this.unavailableTracks = new Map()
     this.sourceRequests = new Map()
     this.controllers = new Set()
     this.token = ""
@@ -32,6 +36,7 @@ export class PlaybackController {
     this.driver = null
     this.shouldPlay = false
     this.session = null
+    this.failedSelection = null
     this.radioRequest = null
     this.radioGeneration = 0
     this.navigationRequests = new Map()
@@ -39,7 +44,7 @@ export class PlaybackController {
     this.playbackRef = { current: { time: 0, playing: false } }
     this.subscribe = listener => { this.listeners.add(listener); return () => this.listeners.delete(listener) }
     this.getSnapshot = () => this.state
-    for (const name of ["playTrack", "nextTrack", "previousTrack", "play", "pause", "toggle", "seek", "stop", "retry", "fallback", "setAutoplay", "like", "setQueue", "reportProgress", "reportPlaying", "reportPause", "reportBuffering", "reportReady", "reportError", "ended"]) this[name] = this[name].bind(this)
+    for (const name of ["playTrack", "nextTrack", "previousTrack", "play", "pause", "toggle", "seek", "stop", "retry", "fallback", "setAutoplay", "like", "setQueue", "reportProgress", "reportPlaying", "reportPause", "reportBuffering", "reportReady", "reportAutoplayBlocked", "reportError", "ended"]) this[name] = this[name].bind(this)
   }
   update(patch) {
     this.state = { ...this.state, ...patch }
@@ -60,6 +65,7 @@ export class PlaybackController {
     if (this.token === token && (!email || this.email === email)) return
     this.cancelRequests()
     this.sourceCache.clear()
+    this.unavailableTracks.clear()
     this.radioGeneration += 1
     this.radioRequest = null
     this.token = token
@@ -67,6 +73,7 @@ export class PlaybackController {
       try { this.driver?.pause() } catch { /* The old account's player may already be detached. */ }
       this.shouldPlay = false
       this.session = null
+      this.failedSelection = null
       this.email = email
       this.navigationRequests.clear()
       this.completedNavigation.clear()
@@ -99,6 +106,7 @@ export class PlaybackController {
     const promise = this.playTrack(track, options)
     this.navigationRequests.set(navigationKey, { generation: this.generation, promise })
     void promise.then(success => {
+      if (!success && this.failedSelection?.generation === this.generation && trackKey(this.failedSelection.track) === trackKey(track)) this.failedSelection.navigationKey = navigationKey
       if (success) {
         this.completedNavigation.add(navigationKey)
         while (this.completedNavigation.size > 30) this.completedNavigation.delete(this.completedNavigation.values().next().value)
@@ -121,7 +129,8 @@ export class PlaybackController {
     const key = `${trackKey(track)}:${previewOnly}`
     const cached = this.sourceCache.get(key)
     if (!force && cached?.expires > this.clock()) {
-      if (cached.error) throw new Error(cached.error)
+      if (cached.error) throw lookupError(cached.error)
+      this.unavailableTracks.delete(trackKey(track))
       return cached.source
     }
     if (!force && this.sourceRequests.has(key)) return this.sourceRequests.get(key)
@@ -137,16 +146,23 @@ export class PlaybackController {
       headers: { Authorization: `Bearer ${this.token}` }, signal: controller.signal,
     })).then(async response => {
       if (!response.ok) {
-        const message = response.status === 401 ? "Sign in again to choose another song." : "This song is unavailable. Try another track."
+        const unavailable = response.status === 404 || response.status === 410
+        const message = response.status === 401 ? "Sign in again to choose another song." : unavailable ? "This song is unavailable. Try another track." : response.status === 429 ? "Song lookup is busy. Wait a moment, then tap Retry." : "Song lookup was interrupted. Tap Retry to continue."
         if (response.status === 404 && !controller.signal.aborted) {
           this.sourceCache.set(key, { error: message, expires: this.clock() + 60000 })
           while (this.sourceCache.size > 8) this.sourceCache.delete(this.sourceCache.keys().next().value)
         }
-        throw new Error(message)
+        throw lookupError(message, unavailable ? "unavailable" : "temporary")
       }
-      const source = await response.json()
-      if (typeof source?.url !== "string" || !source.url || !["hls", "preview", "youtube", "progressive"].includes(source.type)) throw new Error("No playable source was found.")
+      let source = await response.json()
+      if (typeof source?.url !== "string" || !source.url || !["hls", "preview", "youtube", "progressive"].includes(source.type)) throw lookupError("No playable source was found.")
+      let url
+      try { url = new URL(source.url, this.baseUrl || globalThis.location?.origin || "http://localhost") } catch { throw lookupError("No playable source was found.") }
+      if (!["http:", "https:"].includes(url.protocol) || url.username || url.password) throw lookupError("No playable source was found.")
+      if (source.type === "youtube" && (!/^(www\.)?youtube(?:-nocookie)?\.com$/.test(url.hostname) || !/^\/embed\/[A-Za-z0-9_-]{11}$/.test(url.pathname))) throw lookupError("No playable YouTube source was found.")
+      source = { ...source, url: url.href }
       if (controller.signal.aborted) throw new DOMException("Cancelled", "AbortError")
+      this.unavailableTracks.delete(trackKey(track))
       const ttl = source.type === "progressive" ? 8 * 60000 : source.type === "hls" ? 3600000 : 30 * 60000
       this.sourceCache.set(key, { source, expires: this.clock() + ttl })
       while (this.sourceCache.size > 8) this.sourceCache.delete(this.sourceCache.keys().next().value)
@@ -167,12 +183,14 @@ export class PlaybackController {
     if (!track) { this.reportError("This song has incomplete details. Choose another track."); return false }
     position = finiteTime(position)
     const intent = ++this.intentVersion
+    this.lastSourceFailure = null
+    this.failedSelection = null
     this.cancelRequests()
     this.radioGeneration += 1
     this.radioRequest = null
     const generation = this.generation
     const previousTrack = this.state.currentTrack
-    this.update({ resolving: true, playbackError: "", playbackNotice: "Finding your song…", radioLoading: false, radioError: "" })
+    this.update({ resolving: true, pendingTrack: track, failedTrack: null, playbackError: "", playbackNotice: "Finding your song…", radioLoading: false, radioError: "" })
     try {
       const source = await this.resolve(track, previewOnly, force)
       if (generation !== this.generation) return false
@@ -186,13 +204,19 @@ export class PlaybackController {
         sourceRevision: this.state.sourceRevision + 1, playbackQueue: normalizedQueue, queueIndex,
         radioStartIndex: queue === this.state.playbackQueue || !queue && queueIndex >= 0 ? this.state.radioStartIndex : null,
         duration: finiteTime(source.duration) || track.duration, position, resumePosition: position,
-        resolving: false, playing: false, buffering: this.shouldPlay, favorited: false, playbackNotice: "", playbackError: "",
+        resolving: false, pendingTrack: null, failedTrack: null, playing: false, buffering: this.shouldPlay, favorited: false, playbackNotice: "", playbackError: "",
       })
       void this.primeNext()
       return true
     } catch (error) {
       if (generation !== this.generation || error?.name === "AbortError") return false
-      this.update({ resolving: false, playbackNotice: "", playbackError: typeof error?.message === "string" ? error.message : "Couldn’t load this song." })
+      this.lastSourceFailure = { generation, unavailable: error?.code === "unavailable" }
+      if (this.lastSourceFailure.unavailable) {
+        this.unavailableTracks.set(trackKey(track), this.clock() + 60000)
+        while (this.unavailableTracks.size > 200) this.unavailableTracks.delete(this.unavailableTracks.keys().next().value)
+      }
+      this.failedSelection = { track, generation, options: { artist: track.artist, queue, index, position, previewOnly, preserveSession } }
+      this.update({ resolving: false, pendingTrack: null, failedTrack: track, playbackNotice: "", playbackError: typeof error?.message === "string" ? error.message : "Couldn’t load this song." })
       return false
     }
   }
@@ -237,7 +261,9 @@ export class PlaybackController {
     this.controllers.add(controller)
     let timedOut = false
     const timeout = setTimeout(() => { timedOut = true; controller.abort() }, this.radioTimeout)
-    const excluded = [...new Set([trackKey(this.state.currentTrack), ...this.state.playbackQueue.map(trackKey)])].filter(id => /^[A-Za-z0-9_-]{1,80}$/.test(id)).slice(-200)
+    for (const [key, expires] of this.unavailableTracks) if (expires <= this.clock()) this.unavailableTracks.delete(key)
+    const known = new Set([...this.state.playbackQueue.map(trackKey), ...this.unavailableTracks.keys(), trackKey(this.state.currentTrack)])
+    const excluded = [...known].filter(id => /^[A-Za-z0-9_-]{1,80}$/.test(id)).slice(-200)
     this.update({ radioLoading: true, radioError: "" })
     const promise = Promise.resolve().then(() => this.fetcher(`${this.baseUrl}/radio`, {
       method: "POST", headers: { "Content-Type": "application/json", Authorization: `Bearer ${this.token}` },
@@ -246,7 +272,7 @@ export class PlaybackController {
       if (!response.ok) throw new Error("Radio is temporarily unavailable.")
       const data = await response.json()
       if (generation !== this.generation || radioGeneration !== this.radioGeneration || controller.signal.aborted || !this.state.autoplay) return []
-      const seen = new Set(excluded)
+      const seen = new Set(known)
       const tracks = normalizeTracks(data?.tracks).filter(track => {
         const key = trackKey(track)
         if (!track?.title || !track?.artist?.name || seen.has(key)) return false
@@ -278,31 +304,57 @@ export class PlaybackController {
   }
   async nextTrack({ automatic = false } = {}) {
     if (automatic && this.state.resolving) return false
+    let continuePlaying = automatic ? this.shouldPlay : true
+    let refilled = false
+    const fail = message => {
+      if (automatic) { this.shouldPlay = false; this.playbackRef.current.playing = false }
+      this.update({ ...(automatic ? { playing: false } : {}), buffering: false, playbackNotice: "", playbackError: message })
+      return false
+    }
+    const refill = async () => {
+      const generation = this.generation
+      const intent = this.intentVersion
+      refilled = true
+      await this.ensureRadio()
+      if (this.intentVersion !== intent) continuePlaying = this.shouldPlay
+      return generation === this.generation
+    }
     let nextIndex = this.state.queueIndex + 1
     let next = this.state.queueIndex >= 0 ? this.state.playbackQueue[nextIndex] : null
     if (automatic && !this.state.autoplay && this.state.radioStartIndex !== null && nextIndex >= this.state.radioStartIndex) next = null
     if (!next && this.state.autoplay) {
-      const generation = this.generation
-      await this.ensureRadio()
-      if (generation !== this.generation) return false
+      if (!await refill()) return false
       nextIndex = this.state.queueIndex + 1
       next = this.state.playbackQueue[nextIndex]
     }
     if (!next) {
-      if (automatic) { this.shouldPlay = false; this.update({ playing: false, buffering: false, playbackNotice: this.state.autoplay ? (this.state.radioError || "Radio has reached the end.") : "Queue finished" }) }
+      if (automatic && this.state.autoplay) return fail(this.state.radioError || "Radio has no more matching songs. Tap Retry to check again.")
+      if (automatic) { this.shouldPlay = false; this.update({ playing: false, buffering: false, playbackNotice: "Queue finished", playbackError: "" }) }
       return false
     }
-    for (let attempt = 0; next && attempt < 3; attempt += 1) {
-      const pending = this.playTrack(next, { queue: this.state.playbackQueue, index: nextIndex })
+    for (let attempt = 0; next && attempt < 12; attempt += 1) {
+      const pending = this.playTrack(next, { queue: this.state.playbackQueue, index: nextIndex, startPlaying: continuePlaying })
       const generation = this.generation
+      const intent = this.intentVersion
       if (await pending) return true
       if (generation !== this.generation || !this.token) return false
-      nextIndex += 1
+      if (this.intentVersion !== intent) continuePlaying = this.shouldPlay
+      if (!this.lastSourceFailure?.unavailable) return fail(this.state.playbackError || "Song lookup was interrupted. Tap Retry to continue.")
+      // Removing a confirmed unavailable entry lets Retry make progress without
+      // moving the cursor away from the song that is still attached to the player.
+      const radioStartIndex = this.state.radioStartIndex
+      this.failedSelection = null
+      this.update({ playbackQueue: this.state.playbackQueue.filter((_track, index) => index !== nextIndex),
+        failedTrack: null, radioStartIndex: radioStartIndex !== null && nextIndex < radioStartIndex ? radioStartIndex - 1 : radioStartIndex })
       next = this.state.playbackQueue[nextIndex]
+      if (!next && this.state.autoplay && !refilled && attempt < 11) {
+        if (!await refill()) return false
+        nextIndex = this.state.queueIndex + 1
+        next = this.state.playbackQueue[nextIndex]
+      }
       if (automatic && !this.state.autoplay && this.state.radioStartIndex !== null && nextIndex >= this.state.radioStartIndex) next = null
     }
-    this.update({ buffering: false, playbackError: "The next songs are unavailable. Choose another track or retry." })
-    return false
+    return fail("The next songs are unavailable. Tap Retry to find more music or choose another track.")
   }
   previousTrack() {
     if (this.state.position > 3) { this.seek(0); return this.play() }
@@ -313,11 +365,22 @@ export class PlaybackController {
     return this.play()
   }
   play() {
+    if (this.failedSelection && !this.state.playing) return this.retry()
+    if (this.session?.ended && this.state.autoplay) {
+      this.intentVersion += 1
+      this.shouldPlay = true
+      this.update({ buffering: true, playbackError: "", playbackNotice: "Finding the next song…" })
+      return this.retry()
+    }
     if (!this.state.audioUrl && this.state.currentTrack) return this.playTrack(this.state.currentTrack, { position: this.state.resumePosition, queue: this.state.playbackQueue, index: this.state.queueIndex })
-    this.intentVersion += 1
+    const intent = ++this.intentVersion
+    const generation = this.generation
+    const driver = this.driver
     this.shouldPlay = true
-    return Promise.resolve().then(() => this.driver?.play()).catch(error => {
-      if (error?.name === "NotAllowedError") this.update({ playbackNotice: "Ready — tap play", buffering: false })
+    if (!this.state.playing) this.update({ buffering: true })
+    return Promise.resolve().then(() => { if (generation === this.generation && intent === this.intentVersion && this.shouldPlay) return driver?.play() }).catch(error => {
+      if (generation !== this.generation || intent !== this.intentVersion || error?.name === "AbortError") return
+      if (error?.name === "NotAllowedError") this.reportAutoplayBlocked()
       else this.reportError("Couldn’t start audio. Tap retry.")
     })
   }
@@ -340,9 +403,15 @@ export class PlaybackController {
     try { this.driver?.pause() } catch { /* The stopped player may already be detached. */ }
     this.shouldPlay = false
     this.session = null
+    this.failedSelection = null
     this.update({ ...initialState, autoplay: this.state.autoplay, sourceRevision: this.state.sourceRevision + 1 })
   }
   retry() {
+    if (this.failedSelection) {
+      const { track, options, navigationKey } = this.failedSelection
+      const retryOptions = { ...options, force: true, startPlaying: true }
+      return navigationKey ? this.playNavigationTrack(track, navigationKey, retryOptions) : this.playTrack(track, retryOptions)
+    }
     if (!this.state.currentTrack) return Promise.resolve(false)
     if (this.session?.ended) {
       for (const [key, value] of this.sourceCache) if (value.error) this.sourceCache.delete(key)
@@ -361,14 +430,20 @@ export class PlaybackController {
     if (enabled) void this.primeNext()
   }
   reportReady({ start = true } = {}) {
-    this.update({ buffering: false, playbackError: "" })
-    if (this.shouldPlay && start) void this.play()
+    this.update({ buffering: false, ...(this.failedSelection ? {} : { playbackError: "" }) })
+    if (this.shouldPlay && start && !this.failedSelection) void this.play()
+  }
+  reportAutoplayBlocked() {
+    this.intentVersion += 1
+    this.shouldPlay = false
+    this.playbackRef.current.playing = false
+    this.update({ playing: false, buffering: false, playbackError: "", playbackNotice: "Tap Play to continue — your browser paused autoplay." })
   }
   reportPlaying() {
     this.shouldPlay = true
     this.playbackRef.current.playing = true
     if (this.session) { this.session.lastClock = this.clock(); this.session.lastPosition = this.state.position }
-    this.update({ playing: true, buffering: false, playbackNotice: "", playbackError: "" })
+    this.update({ playing: true, buffering: false, ...(this.failedSelection ? {} : { playbackNotice: "", playbackError: "" }) })
     this.sendEvent("start")
   }
   reportPause() {
@@ -417,7 +492,7 @@ export class PlaybackController {
     if (this.session) this.session.ended = true
     this.finishSession("complete")
     this.playbackRef.current.playing = false
-    this.update({ playing: false, buffering: false })
+    this.update({ playing: false, buffering: this.shouldPlay, playbackNotice: "Finding the next song…" })
     return this.nextTrack({ automatic: true })
   }
 }

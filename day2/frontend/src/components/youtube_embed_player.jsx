@@ -48,19 +48,21 @@ export default function YouTubeEmbedPlayer({
   onEnded,
   onTimeUpdate,
   onError,
+  onAutoplayBlocked,
 }) {
   const hostRef = useRef(null)
   const playerRef = useRef(null)
+  const startWaitRef = useRef(() => {})
   useImperativeHandle(ref, () => ({
-    play: () => playerRef.current?.playVideo(),
+    play: () => { startWaitRef.current(); return playerRef.current?.playVideo() },
     pause: () => playerRef.current?.pauseVideo(),
     seek: time => playerRef.current?.seekTo(time, true),
   }), [])
   const callbacksRef = useRef({})
 
   useEffect(() => {
-    callbacksRef.current = { onReady, onPlaying, onPause, onEnded, onTimeUpdate, onError }
-  }, [onReady, onPlaying, onPause, onEnded, onTimeUpdate, onError])
+    callbacksRef.current = { onReady, onPlaying, onPause, onEnded, onTimeUpdate, onError, onAutoplayBlocked }
+  }, [onReady, onPlaying, onPause, onEnded, onTimeUpdate, onError, onAutoplayBlocked])
 
   useEffect(() => {
     const host = hostRef.current
@@ -68,6 +70,19 @@ export default function YouTubeEmbedPlayer({
     let cancelled = false
     let player
     let progressTimer
+    let readyTimer
+    let bufferingTimer
+    const clearWait = () => { window.clearTimeout(readyTimer); window.clearTimeout(bufferingTimer); readyTimer = undefined; bufferingTimer = undefined }
+    const fail = error => {
+      if (cancelled) return
+      clearWait()
+      stopProgress()
+      callbacksRef.current.onError?.(error)
+    }
+    const startWait = () => {
+      if (!cancelled && !bufferingTimer) bufferingTimer = window.setTimeout(() => fail(new Error("YouTube stopped responding")), 20000)
+    }
+    startWaitRef.current = startWait
 
     const stopProgress = () => {
       if (progressTimer) window.clearInterval(progressTimer)
@@ -87,6 +102,7 @@ export default function YouTubeEmbedPlayer({
         // YouTube replaces its mount element. React must keep ownership of the wrapper.
         const mount = document.createElement("div")
         host.replaceChildren(mount)
+        readyTimer = window.setTimeout(() => fail(new Error("YouTube could not get ready")), 15000)
         player = new YT.Player(mount, {
           width: "100%",
           height: "100%",
@@ -101,42 +117,54 @@ export default function YouTubeEmbedPlayer({
           events: {
             onReady: event => {
               if (cancelled) return
+              window.clearTimeout(readyTimer)
+              readyTimer = undefined
               callbacksRef.current.onReady?.(event.target)
             },
             onStateChange: event => {
               if (cancelled) return
               if (event.data === YT.PlayerState.PLAYING) {
+                clearWait()
                 stopProgress()
                 reportProgress()
                 progressTimer = window.setInterval(reportProgress, 500)
                 callbacksRef.current.onPlaying?.()
               } else if (event.data === YT.PlayerState.PAUSED) {
+                window.clearTimeout(bufferingTimer)
+                bufferingTimer = undefined
                 stopProgress()
                 reportProgress()
                 callbacksRef.current.onPause?.()
               } else if (event.data === YT.PlayerState.ENDED) {
+                clearWait()
                 stopProgress()
                 reportProgress()
                 callbacksRef.current.onEnded?.()
               } else if (event.data === YT.PlayerState.BUFFERING) {
+                startWait()
                 callbacksRef.current.onPause?.(true)
               }
             },
-            onError: event => {
+            onAutoplayBlocked: () => {
+              if (cancelled) return
+              clearWait()
               stopProgress()
-              callbacksRef.current.onError?.(event.data)
+              callbacksRef.current.onAutoplayBlocked?.()
             },
+            onError: event => fail(event.data),
           },
         })
         playerRef.current = player
       })
       .catch(error => {
-        if (!cancelled) callbacksRef.current.onError?.(error)
+        fail(error)
       })
 
     return () => {
       cancelled = true
       playerRef.current = null
+      startWaitRef.current = () => {}
+      clearWait()
       stopProgress()
       if (player?.destroy) {
         try {

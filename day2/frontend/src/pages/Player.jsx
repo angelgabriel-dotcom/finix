@@ -32,11 +32,12 @@ export default function Player() {
   const requestedSongDuration = requestedSong?.duration
   const navigate = useNavigate()
   const { token } = useAuth()
-  const { playTrack, setQueue, currentTrack, controller } = useMusic()
+  const { playTrack, setQueue, currentTrack, pendingTrack, failedTrack, resolving, buffering, playbackError, playbackNotice, controller } = useMusic()
   const [profileResult, setProfileResult] = useState(null)
   const [bioResult, setBioResult] = useState(null)
   const [showAllTrending, setShowAllTrending] = useState(false)
   const [showAllRecent, setShowAllRecent] = useState(false)
+  const [profileRequestVersion, setProfileRequestVersion] = useState(0)
   const profileKey = artist ? `${artist.deezerId || artist.id || ""}:${artist.name}` : ""
   const suggestionStorageKey = `finix-profile-picks:${profileKey}`
   const profile = profileResult?.key === profileKey ? profileResult.data : null
@@ -52,6 +53,9 @@ export default function Player() {
       return undefined
     }
     const controller = new AbortController()
+    let timedOut = false
+    let cancelled = false
+    const timeout = window.setTimeout(() => { timedOut = true; controller.abort() }, 15000)
     const params = new URLSearchParams({ name: artist.name })
     if (artist.image) params.set("artist_image", artist.image)
     let previousPicks = { trending: [], recent: [] }
@@ -101,17 +105,17 @@ export default function Player() {
         }
       })
       .catch(error => {
-        if (error.name !== "AbortError") {
+        if (!cancelled && (error.name !== "AbortError" || timedOut)) {
           setProfileResult({
             key: profileKey,
             data: { artist, bio: artist.bio || "", trending: [], recent: [] },
             error: true,
           })
         }
-      })
+      }).finally(() => window.clearTimeout(timeout))
 
-    return () => controller.abort()
-  }, [artist, artist?.name, navigate, profileKey, suggestionStorageKey])
+    return () => { cancelled = true; window.clearTimeout(timeout); controller.abort() }
+  }, [artist, artist?.name, navigate, profileKey, suggestionStorageKey, profileRequestVersion])
 
   useEffect(() => {
     if (!bioName) return undefined
@@ -148,6 +152,8 @@ export default function Player() {
   }
 
   const displayedArtist = { ...(artist || {}), ...(profile?.artist || {}) }
+  const loadingTrack = pendingTrack || failedTrack || (buffering ? currentTrack : null)
+  const showPlaybackStatus = loadingTrack?.artist?.name.toLowerCase() === displayedArtist.name?.toLowerCase()
   if (!displayedArtist.image) displayedArtist.image = artist?.image || ""
   const trending = profile?.trending || []
   const recent = profile?.recent || []
@@ -172,6 +178,10 @@ export default function Player() {
       </section>
 
       <div className="artist-profile-content">
+        {showPlaybackStatus && <div className="profile-playback-status" role={failedTrack ? "alert" : "status"}>
+          <div><strong>{loadingTrack.title}</strong><span>{resolving ? "Getting your song ready…" : playbackError || playbackNotice || "Loading audio…"}</span></div>
+          {failedTrack && <button type="button" onClick={controller.retry}>Retry song</button>}
+        </div>}
         <section className="artist-bio-section">
           <div className="profile-section-heading"><div><span>THE STORY</span><h2>About {displayedArtist.name || artist?.name}</h2></div></div>
           {bioInfo?.bio || profile?.bio ? <p className="artist-bio-copy">{bioInfo?.bio || profile?.bio}</p> : <p className="artist-bio-copy artist-bio-empty">{bioLoading ? "Finding the story behind the music…" : "A bio isn’t available for this artist yet. Explore their music below."}</p>}
@@ -189,6 +199,7 @@ export default function Player() {
             {trending.length > 5 && <button className="profile-show-more" onClick={() => setShowAllTrending(value => !value)}>{showAllTrending ? "Show less" : `Show all ${trending.length} top tracks`}</button>}
           </>}
           {!loading && !trending.length && <p className="profile-loading">{loadError ? "Top tracks are unavailable right now." : "No trending tracks found."}</p>}
+          {loadError && <button className="profile-retry-button" type="button" onClick={() => { setProfileResult(null); setProfileRequestVersion(value => value + 1) }}>Retry artist</button>}
         </section>
 
         <section className="artist-music-section recent-music-section">
