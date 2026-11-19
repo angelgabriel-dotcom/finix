@@ -92,10 +92,12 @@ export default function BottomPlayer() {
           <div className="player-timeline"><span>{timeLabel(position)}</span><input type="range" min="0" max={duration || 1} step="0.1" value={Math.min(position, duration || 1)} disabled={!audioUrl || !duration} onChange={event => controller.seek(Number(event.target.value))} aria-label="Playback position" aria-valuetext={`${timeLabel(position)} of ${timeLabel(duration)}`} /><span>{timeLabel(duration)}</span></div>
         </div>
         <div className="player-actions">
-          {playbackError && <button className="lyrics-toggle" type="button" onClick={controller.retry}>Retry</button>}
-          <button className="favorite-toggle" type="button" onClick={controller.like} disabled={music.favorited || !audioUrl} aria-pressed={music.favorited} aria-label="Save song to favorites">{music.favorited ? "♥" : "♡"}</button>
-          <button className={`autoplay-toggle ${autoplay ? "active" : ""}`} type="button" onClick={() => controller.setAutoplay(!autoplay)} aria-pressed={autoplay} title="Continue with similar songs after your queue">∞ <span>{radioLoading ? "Finding radio…" : "Autoplay"}</span></button>
-          <button className="lyrics-toggle" type="button" onClick={() => setFullScreenOpen(true)} aria-expanded={fullScreenOpen} aria-controls="fullscreen-lyrics" aria-haspopup="dialog" aria-label="Open fullscreen lyrics">♫ <span>Lyrics</span></button>
+          <div className="player-tools">
+            {playbackError && <button className="lyrics-toggle player-retry" type="button" onClick={controller.retry}>Retry</button>}
+            <button className="favorite-toggle" type="button" onClick={controller.like} disabled={music.favorited || !audioUrl} aria-pressed={music.favorited} aria-label="Save song to favorites">{music.favorited ? "♥" : "♡"}</button>
+            <button className="lyrics-toggle" type="button" onClick={() => setFullScreenOpen(true)} aria-expanded={fullScreenOpen} aria-controls="fullscreen-lyrics" aria-haspopup="dialog" aria-label="Open fullscreen lyrics"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h12M6 10h12M6 15h8M6 20h5" /></svg><span>Lyrics</span></button>
+          </div>
+          <button className={`autoplay-toggle ${autoplay ? "active" : ""}`} type="button" onClick={() => controller.setAutoplay(!autoplay)} aria-pressed={autoplay} aria-busy={radioLoading} aria-label={`Autoplay: ${autoplay ? "on" : "off"}. ${radioLoading ? "Finding similar songs." : "Play similar songs when the queue ends."}`} title="Play similar songs when the queue ends"><span className="autoplay-label">Autoplay</span><span className="autoplay-state" aria-hidden="true">{autoplay ? "On" : "Off"}</span></button>
         </div>
       </div>
     </div>}
