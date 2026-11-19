@@ -533,3 +533,22 @@ test("autoplay audit: a radio retry excludes tracks confirmed unavailable", asyn
   assert.equal(player.state.currentTrack.id, "available")
   assert.ok(exclusions.some(ids => missing.every(track => ids.includes(track.id))))
 })
+
+test("feedback refresh keeps the current audio and original queue intact", async () => {
+  const player = controller(url => Promise.resolve(response(url === "/radio" ? { tracks: [track("radio")] } : source("seed"))))
+  let pauses = 0
+  player.setDriver({ play: () => {}, pause: () => { pauses += 1 }, seek: () => {} })
+  const queue = [track("seed"), track("chosen")]
+  await player.playTrack(queue[0], { queue, index: 0 })
+  player.reportPlaying()
+  player.setAutoplay(true)
+  await player.ensureRadio()
+  const revision = player.state.sourceRevision
+  const audio = player.state.audioUrl
+  player.refreshRadio()
+  assert.deepEqual(player.state.playbackQueue.map(trackKey), ["seed", "chosen"])
+  assert.equal(player.state.sourceRevision, revision)
+  assert.equal(player.state.audioUrl, audio)
+  assert.equal(player.state.playing, true)
+  assert.equal(pauses, 0)
+})

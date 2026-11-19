@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { useMusic } from "../music_context"
+import { useFeedback } from "../feedback_context"
+import TrackFeedback from "../components/track_feedback"
 import { API_BASE_URL } from "../api"
 import { normalizeTracks, normalizeArtists, normalizeHistory } from "../track_data"
 import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
@@ -80,6 +82,7 @@ function TrackCard({ track, index, onPlay }) {
         <span className="home-track-play"><PlayIcon /></span>
       </button>
       <button className="home-track-title" onClick={() => onPlay(track)} title={track.title}>{track.title}</button>
+      <TrackFeedback track={track} className="card-feedback" />
       <span className="home-track-artist">{track.artist?.name || "Unknown artist"}</span>
       {track.recommendation_kind && <span className="recommendation-tag" title={track.recommendation_reason}>{track.recommendation_kind === "familiar" ? "Familiar sounds" : "A fresh pick"}</span>}
     </article>
@@ -101,6 +104,7 @@ function ArtistCard({ artist, onOpen }) {
 
 export default function Home() {
   const { email, logout, token } = useAuth()
+  const { version: feedbackVersion } = useFeedback()
   const [tracks, setTracks] = useState([])
   const [artists, setArtists] = useState([])
   const [history, setHistory] = useState(() => readHistory(email))
@@ -120,7 +124,7 @@ export default function Home() {
   const { sidebarOpen, sidebarRef, triggerRef, openSidebar, closeSidebar } = useMobileSidebar()
   const navigate = useNavigate()
   const { stopPlayback } = useMusic()
-  const recommendationKey = `${token}:${recommendationRefresh}`
+  const recommendationKey = `${token}:${recommendationRefresh}:${feedbackVersion}`
   const recommendations = recommendationResult?.key === recommendationKey ? recommendationResult.tracks : []
   const recommendationsLoading = loading || recommendationResult?.key !== recommendationKey
 
@@ -316,7 +320,8 @@ export default function Home() {
           <span className="home-nav-label">YOUR SPACE</span>
           <button className="home-nav-link active" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}><span>⌂</span> Home</button>
           <button className="home-nav-link" onClick={() => navigate("/")}><span>⌕</span> Discover</button>
-          <button className="home-nav-link" onClick={() => document.getElementById("home-trending")?.scrollIntoView({ behavior: "smooth" })}><span>↗</span> Charts</button>
+          <button className="home-nav-link" onClick={() => navigate("/charts")}><span>↗</span> Charts</button>
+          <button className="home-nav-link" onClick={() => navigate("/browse")}><span>☷</span> Browse</button>
           <button className="home-nav-link" onClick={() => document.getElementById("home-artists")?.scrollIntoView({ behavior: "smooth" })}><span>♬</span> Artists</button>
           <button className="home-nav-link" onClick={() => document.getElementById("home-recent")?.scrollIntoView({ behavior: "smooth" })}><span>◷</span> Recently played</button>
         </nav>

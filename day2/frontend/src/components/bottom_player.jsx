@@ -9,6 +9,7 @@ import YouTubeEmbedPlayer from "./youtube_embed_player"
 import { useAudioPlayback } from "./use_audio_playback"
 import { useMediaSession } from "./use_media_session"
 import "./bottom_player.css"
+import TrackFeedback from "./track_feedback"
 
 function timeLabel(time) {
   const seconds = Math.max(0, Math.floor(Number(time) || 0))
@@ -82,8 +83,9 @@ export default function BottomPlayer() {
       <div className="bottom-player" role="region" aria-label="Music player">
         <div className="player-track">{(currentTrack.image || currentArtist?.image) && <img src={currentTrack.image || currentArtist.image} alt="" />}
           <div className="player-track-copy"><strong title={currentSongTitle}>{currentSongTitle}</strong>
-            <span role="status">{playbackError || playbackNotice || (resolving ? "Finding your song…" : buffering ? "Buffering…" : isPreview ? `30-second preview · ${currentArtist?.name}` : isYouTube ? `Via YouTube · ${currentArtist?.name}` : currentArtist?.name)}</span>
+            <span role="status">{playbackError || playbackNotice || (resolving ? "Finding your song…" : buffering ? "Buffering…" : isPreview ? `Song preview · ${currentArtist?.name}` : isYouTube ? `Via YouTube · ${currentArtist?.name}` : currentArtist?.name)}</span>
           </div>
+          <TrackFeedback track={currentTrack} className="player-feedback" />
         </div>
         <div className="player-transport">
           <div className="transport-buttons">

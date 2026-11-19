@@ -206,7 +206,8 @@ export class PlaybackController {
         duration: finiteTime(source.duration) || track.duration, position, resumePosition: position,
         resolving: false, pendingTrack: null, failedTrack: null, playing: false, buffering: this.shouldPlay, favorited: false, playbackNotice: "", playbackError: "",
       })
-      void this.primeNext()
+      if (this.radioRefreshPending) { this.radioRefreshPending = false; this.refreshRadio() }
+      else void this.primeNext()
       return true
     } catch (error) {
       if (generation !== this.generation || error?.name === "AbortError") return false
@@ -228,6 +229,15 @@ export class PlaybackController {
     this.radioRequest = null
     this.update({ playbackQueue: normalized, queueIndex: index, radioStartIndex: null, radioLoading: false })
     void this.primeNext()
+  }
+  refreshRadio() {
+    if (this.state.resolving) { this.radioRefreshPending = true; return }
+    this.radioGeneration += 1
+    this.radioRequest = null
+    const start = this.state.radioStartIndex
+    const keep = start === null ? this.state.playbackQueue.length : Math.max(start, this.state.queueIndex + 1)
+    this.update({ playbackQueue: this.state.playbackQueue.slice(0, keep), radioLoading: false, radioError: "" })
+    if (this.token && this.state.currentTrack) void this.primeNext()
   }
   async primeNext() {
     const next = this.state.playbackQueue[this.state.queueIndex + 1]

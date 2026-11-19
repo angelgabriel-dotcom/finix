@@ -3,6 +3,7 @@ import { useEffect, useMemo, useState } from "react"
 import { useMusic } from "../music_context"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
+import TrackFeedback from "../components/track_feedback"
 import { normalizeArtist, normalizeTrack, normalizeTracks, text, artworkUrl, record } from "../track_data"
 import "./Player.css"
 
@@ -12,13 +13,13 @@ function PlayIcon() {
 
 function TrackRow({ track, index, onPlay }) {
   return (
-    <button className="profile-track-row" onClick={() => onPlay(track)}>
+    <div className="profile-track-item"><button className="profile-track-row" onClick={() => onPlay(track)}>
       <span className="profile-track-index">{String(index + 1).padStart(2, "0")}</span>
       <img src={track.image} alt="" loading="lazy" onError={event => { event.currentTarget.style.visibility = "hidden" }} />
       <span className="profile-track-copy"><strong>{track.title}</strong><small>{track.release_date ? `Released ${track.release_date}` : track.artist?.name}</small></span>
       <span className="profile-track-duration">{track.duration ? `${Math.floor(track.duration / 60)}:${String(track.duration % 60).padStart(2, "0")}` : ""}</span>
       <span className="profile-track-play"><PlayIcon /></span>
-    </button>
+    </button><TrackFeedback track={track} /></div>
   )
 }
 

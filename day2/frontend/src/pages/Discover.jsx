@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
+import TrackFeedback from "../components/track_feedback"
 import { API_BASE_URL } from "../api"
 import { normalizeTracks, normalizeArtists } from "../track_data"
 import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
@@ -257,8 +258,8 @@ export default function Discover() {
         <div className="side-group">
           <span className="side-heading">BROWSE</span>
           <button className="side-link selected" onClick={() => window.scrollTo({ top: 0, behavior: "smooth" })}><span>◈</span> Discover</button>
-          <button className="side-link" onClick={() => document.getElementById("trending")?.scrollIntoView({ behavior: "smooth" })}><span>↗</span> Charts</button>
-          <button className="side-link" onClick={() => document.getElementById("artists")?.scrollIntoView({ behavior: "smooth" })}><span>☷</span> Browse artists</button>
+          <button className="side-link" onClick={() => navigate("/charts")}><span>↗</span> Charts</button>
+          <button className="side-link" onClick={() => navigate("/browse")}><span>☷</span> Browse</button>
           <button className="side-link" onClick={() => setActiveCategory("Trending")}><span>♧</span> Feed</button>
           <button className="side-link" onClick={goToMusic}><span>◉</span> My Library</button>
         </div>
@@ -388,7 +389,7 @@ export default function Discover() {
                   </button>
                   <button className="track-name" onClick={() => openTrack(track)} title={track.title}>{track.title}</button>
                   <span className="track-artist">{track.artist.name}</span>
-                  <button className="track-card-more" onClick={() => openArtist(track.artist)} aria-label={`Explore ${track.artist.name}`}>•••</button>
+                  <TrackFeedback track={track} className="card-feedback" />
                 </article>)}
               </div>
               {pageCount > 1 && <nav className="pagination" aria-label="Song pages">

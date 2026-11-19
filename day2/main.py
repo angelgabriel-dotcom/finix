@@ -21,11 +21,13 @@ from bs4 import BeautifulSoup
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, StreamingResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from listening_store import record_event
-from recommendations import provider_track, recommendations_for
+from listening_store import record_event, record_feedback, feedback_records, FeedbackConflict
+from recommendations import provider_track, recommendations_for, hosted_features
+from recommendation_feedback import available_scopes, features_for
+from discovery import charts_for, browse_for, album_for, collection_for
 
 from project_env import load_project_env
 
@@ -190,7 +192,7 @@ def _preview_source(track: dict | None) -> dict | None:
     preview_url = str(track.get("preview") or "").strip()
     parsed = urlparse(preview_url)
     hostname = (parsed.hostname or "").casefold()
-    if parsed.scheme != "https" or not (hostname == "dzcdn.net" or hostname.endswith(".dzcdn.net")):
+    if parsed.scheme != "https" or not (hostname == "dzcdn.net" or hostname.endswith(".dzcdn.net") or hostname == "audio-ssl.itunes.apple.com"):
         return None
     return {
         "id": str(track.get("id") or ""),
@@ -1280,6 +1282,71 @@ class RadioRequest(BaseModel):
     seed_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
     exclude: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=200)
     limit: int = Field(default=12, ge=1, le=30)
+
+
+class RecommendationFeedback(BaseModel):
+    track_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
+    scope: Literal["track", "artist", "style"]
+    value: int = Field(strict=True, ge=-1, le=1)
+    expected_revision: str | None = Field(default=None, min_length=16, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+
+
+@app.get("/recommendation-feedback")
+def get_recommendation_feedback(request: Request, track_id: str = Query(default="", max_length=80, pattern=r"^[A-Za-z0-9_-]*$"), current_user: str = Depends(get_current_user)):
+    _enforce_rate_limit(request, "feedback-read", 120, 60, current_user)
+    data = {"preferences": feedback_records(current_user)}
+    if track_id:
+        track = catalog_track_by_id(track_id)
+        if not track: raise HTTPException(status_code=404, detail="This song is not indexed yet.")
+        track = hosted_features(track)
+        data.update({"available_scopes": available_scopes(track), "targets": {"track": track_id, "style": track_id, "artist": features_for(track)["artist_name"]}})
+    return JSONResponse(data, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/recommendation-feedback")
+def set_recommendation_feedback(body: RecommendationFeedback, request: Request, current_user: str = Depends(get_current_user)):
+    _enforce_rate_limit(request, "feedback-write", 60, 60, current_user)
+    track = catalog_track_by_id(body.track_id)
+    if not track: raise HTTPException(status_code=404, detail="This song is not indexed yet.")
+    track = hosted_features(track)
+    if body.scope not in available_scopes(track): raise HTTPException(status_code=422, detail="Similar-style feedback is available when the song's style is known.")
+    features = features_for(track)
+    target = features["artist_name"] if body.scope == "artist" else body.track_id
+    try:
+        preference = record_feedback(current_user, body.scope, target, body.track_id, body.value, features, expected_revision=body.expected_revision)
+    except FeedbackConflict as exc: raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return JSONResponse({"preference": preference}, headers={"Cache-Control": "no-store"})
+
+
+@app.get("/discovery/charts")
+async def regional_charts(request: Request, country: str = Query(default="GLOBAL", max_length=6), genre: str = Query(default="All", max_length=30), refresh: bool = False):
+    _enforce_rate_limit(request, "regional-charts", 90, 60)
+    try: return await charts_for(country, genre, refresh)
+    except ValueError as exc: raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/discovery/browse")
+async def browse_collections(request: Request, country: str = Query(default="GLOBAL", max_length=6), refresh: bool = False):
+    _enforce_rate_limit(request, "browse-collections", 90, 60)
+    try: return await browse_for(country, refresh=refresh)
+    except ValueError as exc: raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@app.get("/discovery/albums/{album_id}")
+async def chart_album(album_id: str, request: Request, country: str = Query(default="GLOBAL", max_length=6), refresh: bool = False):
+    _enforce_rate_limit(request, "chart-album", 90, 60)
+    if len(album_id) > 80: raise HTTPException(status_code=400, detail="Choose an album from Charts.")
+    try: return await album_for(album_id, country, refresh=refresh)
+    except ValueError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except httpx.HTTPError as exc: raise HTTPException(status_code=503, detail="Album tracks are temporarily unavailable. Try again.") from exc
+
+
+@app.get("/discovery/collections/{kind}/{slug}")
+async def browse_collection(kind: str, slug: str, request: Request, country: str = Query(default="GLOBAL", max_length=6), refresh: bool = False):
+    _enforce_rate_limit(request, "browse-collection", 90, 60)
+    try: return await collection_for(kind, slug, country, refresh=refresh)
+    except ValueError as exc: raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except httpx.HTTPError as exc: raise HTTPException(status_code=503, detail="This collection is temporarily unavailable. Try again.") from exc
 
 
 @app.post("/listening-events")

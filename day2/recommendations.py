@@ -10,6 +10,7 @@ import time
 import httpx
 from listening_store import profile, record_exposure
 from search_index import catalog_track_by_id, catalog_tracks, upsert_tracks
+from recommendation_feedback import feedback_index, feedback_effect, features_for, similarity as feature_similarity
 
 _pool_cache = {}
 _pool_inflight = {}
@@ -79,13 +80,17 @@ def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(),
     timestamp = int(time.time() if now is None else now)
     signals = user_profile.get("tracks", {})
     exposure = user_profile.get("exposure", {})
+    preferences = feedback_index(user_profile.get("feedback", []))
     excluded = {str(value) for value in exclude}
     if seed: excluded.add(str(seed.get("id", "")))
     artist_affinity = {}
+    recent_songs = set()
     for track_id, signal in signals.items():
-        if signal.get("plays", 0) or signal.get("likes", 0):
+        if signal.get("plays", 0) or signal.get("likes", 0) or signal.get("last_played", 0) >= timestamp - 7 * 86400:
             known = catalog_track_by_id(track_id)
-            if known: artist_affinity[known["artist"]["name"].casefold()] = artist_affinity.get(known["artist"]["name"].casefold(), 0) + signal.get("plays", 0) + signal.get("likes", 0) * 3
+            if known:
+                if signal.get("last_played", 0) >= timestamp - 7 * 86400: recent_songs.add((known["artist"]["name"].casefold(), known["title"].casefold()))
+                if signal.get("plays", 0) or signal.get("likes", 0): artist_affinity[known["artist"]["name"].casefold()] = artist_affinity.get(known["artist"]["name"].casefold(), 0) + signal.get("plays", 0) + signal.get("likes", 0) * 3
     unique = {}
     for track in candidates:
         if not isinstance(track, dict): continue
@@ -97,12 +102,17 @@ def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(),
             unique[key] = {**merged, "related_artist": previous.get("related_artist") or track.get("related_artist", False)}
     familiar, fresh = [], []
     seed = hosted_features(seed) if seed else None
+    if seed and any(value < 0 and feature_similarity(features_for(seed), features) >= .6 for value, features in preferences["styles"]): seed = None
     for track_id, raw in unique.items():
         if track_id in excluded: continue
         signal = signals.get(track_id, {})
-        if signal.get("last_played", 0) >= timestamp - 7 * 86400 or exposure.get(track_id, 0) >= timestamp - 7 * 86400: continue
+        if signal.get("last_played", 0) >= timestamp - 7 * 86400: continue
+        if exposure.get(track_id, 0) >= timestamp - 7 * 86400 and preferences["tracks"].get(track_id) != 1: continue
         if signal.get("skips", 0) >= max(2, signal.get("plays", 0) * 2 + signal.get("likes", 0) * 3): continue
         track = hosted_features(raw)
+        if (track["artist"]["name"].casefold(), track["title"].casefold()) in recent_songs: continue
+        feedback = feedback_effect(track, preferences)
+        if feedback["hidden"]: continue
         artist = track["artist"]["name"].casefold()
         similarity = 0.0
         reasons = []
@@ -130,9 +140,9 @@ def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(),
             if not related and not genre_match and not reasons: continue
             if related: similarity += 1.5; reasons.append("related artist")
         affinity = min(3, artist_affinity.get(artist, 0) * .3)
-        positive = signal.get("likes", 0) > 0 or signal.get("plays", 0) > 0 or artist in artist_affinity
+        positive = feedback["positive"] or signal.get("likes", 0) > 0 or signal.get("plays", 0) > 0 or artist in artist_affinity
         rotation = int(hashlib.sha256(f"{account}:{timestamp // 86400}:{track_id}".encode()).hexdigest()[:8], 16) / 0xffffffff
-        score = similarity + affinity + min(2, signal.get("likes", 0)) + rotation * .8 - signal.get("skips", 0)
+        score = similarity + affinity + min(2, signal.get("likes", 0)) + rotation * .8 - signal.get("skips", 0) + feedback["score"]
         track = {**track, "recommendation_kind": "familiar" if positive else "fresh", "recommendation_reason": ", ".join(reasons[:2]) if reasons else ("An artist you enjoy" if positive else "Something new to try")}
         (familiar if positive else fresh).append((score, track))
     familiar.sort(key=lambda item: (-item[0], item[1]["id"]))
@@ -142,7 +152,8 @@ def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(),
         for index, (_, track) in enumerate(pool):
             artist = track["artist"]["name"].casefold()
             title_key = (artist, track["title"].casefold())
-            if artist_counts.get(artist, 0) >= max(2, math.ceil(limit / 6)) or title_key in titles: continue
+            artist_limit = 1 if preferences["artists"].get(artist, 0) < 0 else max(2, math.ceil(limit / 6))
+            if artist_counts.get(artist, 0) >= artist_limit or title_key in titles: continue
             pool.pop(index)
             selected.append(track)
             artist_counts[artist] = artist_counts.get(artist, 0) + 1
@@ -207,6 +218,9 @@ async def recommendations_for(account, *, seed_id="", exclude=(), limit=12, reco
         user_profile = {**user_profile, "exposure": {}}
     seed = catalog_track_by_id(seed_id) if seed_id else None
     if seed_id and seed is None: return {"tracks": [], "matching": {}, "message": "This track is not indexed yet."}
+    if not seed:
+        preferred_feedback = [preference for preference in user_profile.get("feedback", []) if preference.get("value", 0) > 0]
+        seed = next((known for preference in preferred_feedback if (known := catalog_track_by_id(preference["track_id"]))), None)
     if not seed:
         preferred = sorted(user_profile["tracks"].items(), key=lambda item: (bool(item[1]["likes"] or item[1]["plays"]), item[1]["last_played"]), reverse=True)
         seed = next((catalog_track_by_id(track_id) for track_id, signal in preferred if (signal["likes"] or signal["plays"]) and catalog_track_by_id(track_id)), None)

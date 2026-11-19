@@ -27,6 +27,8 @@
 .player-track { min-width: 0; display: flex; align-items: center; gap: 16px; }
 .player-track > img { width: 56px; height: 56px; flex: 0 0 56px; border-radius: 8px; object-fit: cover; background: var(--finix-surface-raised); }
 .player-track-copy { min-width: 0; display: grid; gap: 8px; }
+.player-track-copy { flex: 1; }
+.player-feedback { flex-shrink: 0; }
 .player-track-copy strong { overflow: hidden; color: var(--finix-text); font-size: 12px; font-weight: 650; text-overflow: ellipsis; white-space: nowrap; }
 .player-track-copy span { overflow: hidden; color: var(--finix-text-muted); font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .player-audio { width: 100%; height: 40px; min-width: 0; color-scheme: dark; accent-color: var(--finix-accent); }
@@ -94,6 +96,7 @@
     border-radius: 16px 16px 0 0;
   }
   .player-track { grid-area: track; gap: 8px; }
+  .player-track { gap: 5px; }
   .player-track > img { width: 36px; height: 36px; flex-basis: 36px; border-radius: 7px; }
   .player-track-copy { gap: 3px; }
   .player-track-copy strong { font-size: 12px; }

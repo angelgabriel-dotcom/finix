@@ -46,6 +46,9 @@ def _connection() -> sqlite3.Connection:
                 metadata TEXT NOT NULL DEFAULT '{}'
             );
             CREATE INDEX IF NOT EXISTS tracks_artist_idx ON tracks(artist COLLATE NOCASE);
+            CREATE TABLE IF NOT EXISTS discovery_cache (
+                cache_key TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at INTEGER NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS youtube_matches (
                 cache_key TEXT PRIMARY KEY,
                 video_id TEXT NOT NULL DEFAULT '',
@@ -152,6 +155,23 @@ def _fts_query(term: str) -> str:
     # Quote each token, add prefix matching, and keep FTS operators user-controlled out.
     tokens = [token.replace('"', '""') for token in term.split() if token]
     return " AND ".join(f'"{token}"*' for token in tokens)
+
+
+def discovery_cache_get(key):
+    with _lock:
+        row = _connection().execute("SELECT payload,updated_at FROM discovery_cache WHERE cache_key=?", (key,)).fetchone()
+    if not row: return None
+    try: payload = json.loads(row["payload"])
+    except (ValueError, TypeError): return None
+    return {"data": payload, "updated_at": row["updated_at"]} if isinstance(payload, dict) else None
+
+
+def discovery_cache_set(key, payload):
+    with _lock:
+        db = _connection()
+        db.execute("INSERT INTO discovery_cache VALUES(?,?,?) ON CONFLICT(cache_key) DO UPDATE SET payload=excluded.payload,updated_at=excluded.updated_at", (key, json.dumps(payload), int(time.time())))
+        db.execute("DELETE FROM discovery_cache WHERE cache_key IN (SELECT cache_key FROM discovery_cache ORDER BY updated_at DESC LIMIT -1 OFFSET 500)")
+        db.commit()
 
 
 def _search_text(value: str) -> str:

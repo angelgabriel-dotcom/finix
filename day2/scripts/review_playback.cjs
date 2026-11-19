@@ -5,13 +5,15 @@ const path = require('node:path')
 const { execFileSync } = require('node:child_process')
 const assert = require('node:assert/strict')
 const origin = process.env.FINIX_REVIEW_URL || 'http://127.0.0.1:4188'
-const port = process.env.FINIX_REVIEW_PORT || '9252'
+const port = process.env.FINIX_REVIEW_PORT || process.argv.find(arg=>arg.startsWith('--port='))?.split('=')[1] || '9252'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const checks = []
 const searchAuditMode = process.argv.includes('--search-audit')
 const autoplayAuditMode = process.argv.includes('--autoplay-audit')
 const nativeStallMode = process.argv.includes('--native-stall')
-const youtubeMode = process.argv.includes('--youtube') || searchAuditMode || autoplayAuditMode
+const feedbackMode = process.argv.includes('--feedback')
+const discoveryMode = process.argv.includes('--discovery')
+const youtubeMode = process.argv.includes('--youtube') || searchAuditMode || autoplayAuditMode || feedbackMode || discoveryMode
 const recoveryMode = process.argv.includes('--recover')
 const metadataMode = process.argv.includes('--metadata')
 function prepareFixtures(root) {
@@ -41,7 +43,8 @@ async function serveFixtures() {
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url, origin).pathname
     if (pathname === '/never-audio.wav') return // Deliberately leave the media request pending.
-    const file = path.resolve(root, `.${pathname === '/' ? '/index.html' : pathname}`)
+    const spaPath = /^\/(charts|browse|albums)(\/|$)/.test(pathname)
+    const file = path.resolve(root, `.${pathname === '/' || spaPath ? '/index.html' : pathname}`)
     if (!file.startsWith(root + path.sep) || !['GET', 'HEAD'].includes(request.method)) { response.writeHead(404); response.end(); return }
     fs.stat(file, (error, stats) => {
       if (error || !stats.isFile()) { response.writeHead(404); response.end(); return }
@@ -88,10 +91,20 @@ async function run() {
   const chart = [fixtureTrack(101), fixtureTrack(102), fixtureTrack(103, 'Second Artist')]
   const radio = [fixtureTrack(201, 'Related Artist'), fixtureTrack(202, 'Fresh Artist')]
   const searched = { ...fixtureTrack(501, 'Faouzia'), title: 'UNETHICAL' }
+  const chartDetails = (kind, country, genre) => ({ entries: Array.from({length:8}, (_, index) => kind === 'songs' ? {...fixtureTrack(101+index),rank:index+1} : {...fixtureTrack('apple_album_'+(101+index)),title:'Test Album '+(101+index),rank:index+1}), source: 'Fixture '+country+' '+genre+' '+kind, updated_at:'2026-11-19T10:00:00Z', stale:false })
+  const collections = [
+    {kind:'genre',slug:'afrosounds',title:'Afrosounds',subtitle:'Rhythm without borders',color:'#899c19'},
+    {kind:'genre',slug:'pop',title:'Pop',subtitle:'Catch the hooks',color:'#247548'},
+    {kind:'mood',slug:'focus',title:'Focus',subtitle:'Find your flow',color:'#596951'},
+    {kind:'event',slug:'party',title:'Party',subtitle:'Bring everyone together',color:'#763ca6'}
+  ]
+  let failDiscovery = false
   const secondSearch = { ...fixtureTrack(502, 'Faouzia'), title: 'Second search' }
   const failedSearchIds = new Set(searchAuditMode ? ['501', '502'] : [])
   let failArtistProfile = false
   let stallNative = nativeStallMode
+  const preferences = new Map()
+  let preferenceRevision = 0
   const apiRequests = []
   const errors = []
   const injectedScripts = []
@@ -116,7 +129,15 @@ async function run() {
     apiRequests.push(url.pathname + url.search)
     let body
     let responseCode = 200
-    if (url.pathname === '/discover-tracks') body = url.searchParams.get('category') === 'Pop' ? [fixtureTrack(401, 'Pop Artist')] : chart
+    if (url.pathname === '/discovery/charts') {
+      const country=url.searchParams.get('country'), genre=url.searchParams.get('genre')
+      if (failDiscovery && !url.searchParams.has('refresh')) {responseCode=503;body={detail:'Temporary charts failure'}}
+      else body={country,country_name:country==='NG'?'Nigeria':'United Kingdom',genre,songs:chartDetails('songs',country,genre),albums:chartDetails('albums',country,genre)}
+    }
+    else if (url.pathname === '/discovery/browse') body={country:url.searchParams.get('country'),collections,artists:[{kind:'artist',slug:'Test Artist',title:'Test Artist',artist:chart[0].artist}],images:[]}
+    else if (url.pathname.startsWith('/discovery/albums/')) body={collection:{id:'apple_album_101',title:'Test Album 101',artist:{name:'Various Artists'},image:`${origin}/favicon.svg`},tracks:chart,source:'Fixture album'}
+    else if (url.pathname.startsWith('/discovery/collections/')) body={collection:collections.find(item=>url.pathname.endsWith('/'+item.slug)),tracks:chart,source:'Fixture collection'}
+    else if (url.pathname === '/discover-tracks') body = url.searchParams.get('category') === 'Pop' ? [fixtureTrack(401, 'Pop Artist')] : chart
     else if (url.pathname === '/artists') body = chart.map(track => track.artist)
     else if (url.pathname === '/artist-profile') {
       if (failArtistProfile) { responseCode = 503; body = { detail: 'Temporary profile failure' } }
@@ -137,15 +158,32 @@ async function run() {
       body = { tracks: autoplayAuditMode ? (excluded.includes('244') ? [] : [241, 242, 243, 244].map(id => fixtureTrack(id))) : radio, matching: { tempo: false, genre: true } }
     }
     else if (url.pathname === '/recommendations') body = { tracks: [fixtureTrack(301, 'Familiar Artist'), fixtureTrack(302, 'New Artist')].map((track, index) => ({ ...track, recommendation_kind: index ? 'fresh' : 'familiar' })) }
-    else if (url.pathname === '/music-search') body = searchAuditMode ? { tracks: [url.searchParams.get('query')?.toLowerCase().includes('second') ? secondSearch : searched], artists: [searched.artist] } : { tracks: chart, artists: [chart[0].artist] }
+    else if (url.pathname === '/music-search') {
+      if (discoveryMode && url.searchParams.get('query')==='offline') {responseCode=503;body={detail:'Offline fixture'}}
+      else body = searchAuditMode ? { tracks: [url.searchParams.get('query')?.toLowerCase().includes('second') ? secondSearch : searched], artists: [searched.artist] } : { tracks: chart, artists: [chart[0].artist] }
+    }
     else if (url.pathname === '/artist-search-live') body = [searchAuditMode ? searched.artist : chart[0].artist]
     else if (url.pathname === '/__audit/recover') {
       failedSearchIds.delete(url.searchParams.get('id'))
       failArtistProfile = url.searchParams.get('profile') === 'fail'
       stallNative = false
+      failDiscovery = url.searchParams.get('discovery') === 'fail'
       body = { ready: true }
     }
     else if (url.pathname === '/listening-events') body = { accepted: true }
+    else if (url.pathname === '/recommendation-feedback') {
+      if (request.method === 'POST') {
+        const input = JSON.parse(request.postData)
+        const target = input.scope === 'artist' ? 'test artist' : input.track_id
+        const key = input.scope + ':' + target
+        const previous = preferences.get(key)
+        if (input.expected_revision && previous?.revision !== input.expected_revision) { responseCode = 409; body = { detail: 'The latest choice was kept' } }
+        else {
+          const preference = { ...input, target, features: { genres: ['pop'], bpm: 120 }, previous_value: previous?.value || 0, revision: 'feedback-revision-' + ++preferenceRevision }
+          preferences.set(key, preference); body = { preference }
+        }
+      } else body = { preferences: [...preferences.values()], available_scopes: ['track', 'artist', 'style'], targets: { track: url.searchParams.get('track_id'), artist: 'test artist', style: url.searchParams.get('track_id') } }
+    }
     else { await call('Fetch.continueRequest', { requestId }).catch(() => {}); return }
     await call('Fetch.fulfillRequest', { requestId, responseCode, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') }).catch(error => {
       if (!error.message.includes('Invalid InterceptionId')) errors.push(`Fixture request failed: ${error.message}`)
@@ -170,12 +208,14 @@ async function run() {
     await call('Page.enable')
     await call('Runtime.enable')
     await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
-    const patterns = ['/discover-tracks', '/artists', '/artist-profile', '/artist-bio', '/resolve-track', '/lyrics', '/radio', '/recommendations', '/music-search', '/artist-search-live', '/listening-events', '/__audit/recover'].map(path => ({ urlPattern: `${origin}${path}*`, requestStage: 'Request' }))
+    const patterns = ['/discovery/', '/discover-tracks', '/artists', '/artist-profile', '/artist-bio', '/resolve-track', '/lyrics', '/radio', '/recommendations', '/music-search', '/artist-search-live', '/listening-events', '/recommendation-feedback', '/__audit/recover'].map(path => ({ urlPattern: `${origin}${path}*`, requestStage: 'Request' }))
     await call('Fetch.enable', { patterns })
     await inject({ source: `(() => {
+      if(window.top!==window)return;
       const payload=btoa(JSON.stringify({sub:'browser@example.test',exp:Math.floor(Date.now()/1000)+86400}));
       localStorage.setItem('soundwave_auth',JSON.stringify({email:'browser@example.test',token:'test.'+payload+'.signature'}));
       localStorage.removeItem('finix-playback:browser@example.test');
+      ${discoveryMode ? "localStorage.removeItem('finix-country:browser@example.test');" : ''}
       window.__mediaHandlers={};
       if(navigator.mediaSession){const original=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);navigator.mediaSession.setActionHandler=(action,handler)=>{window.__mediaHandlers[action]=handler;return original(action,handler)}}
     })()` })
@@ -210,7 +250,105 @@ async function run() {
       window.matchMedia=query=>{if(window.__forceRenderFailure && query==='(max-width: 760px)')throw new Error('Injected player render interruption');return match(query)};
     })()` })
     if (metadataMode) await inject({ source: `window.MediaMetadata=class{constructor(){throw new TypeError('Unsupported metadata fixture')}};` })
-    await call('Page.navigate', { url: origin })
+    if (discoveryMode) {
+      await call('Emulation.setTimezoneOverride', {timezoneId:'Africa/Lagos'})
+      await call('Emulation.setLocaleOverride', {locale:'en-US'})
+    }
+    await call('Page.navigate', { url: discoveryMode ? origin+'/charts' : origin })
+    if (discoveryMode) {
+      const setInput=async (selector,value)=>evaluate(`(() => {const input=document.querySelector(${JSON.stringify(selector)});Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(input,${JSON.stringify(value)});input.dispatchEvent(new Event('input',{bubbles:true}));})()`)
+      const screenshot=async name=>{const shot=await call('Page.captureScreenshot',{format:'png'});fs.writeFileSync('/tmp/finix-'+name+'.png',Buffer.from(shot.data,'base64'))}
+      await waitFor('document.querySelector(".chart-hero h1")?.textContent==="Nigeria" && document.querySelectorAll(".music-card.songs").length===8 && document.querySelectorAll(".music-card.albums").length===8','Charts defaults to the local country and renders ranked songs and albums')
+      await screenshot('charts-1280')
+      await click('.country-picker')
+      await waitFor('document.querySelectorAll(".country-list [role=option]").length===251 && document.activeElement.classList.contains("country-search")','Country chooser offers all countries and focuses search')
+      await setInput('.country-search','United Kingdom')
+      await waitFor('document.querySelectorAll(".country-list [role=option]").length===1','Country search filters the full list')
+      await click('.country-list button')
+      await waitFor('document.querySelector(".chart-hero h1")?.textContent==="United Kingdom" && location.search.includes("country=GB") && localStorage.getItem("finix-country:browser@example.test")==="GB"','Manual country selection loads and persists its chart')
+      await click('.chart-genres button:nth-child(4)')
+      await waitFor('location.search.includes("genre=Pop") && document.querySelector(".chart-source")?.textContent.includes("GB Pop")','Country and genre select matching charts')
+      await click('.chart-section .discovery-text-button')
+      await waitFor('location.search.includes("view=songs") && document.querySelectorAll(".music-card-grid .music-card").length===8 && !document.querySelector("#chart-albums-title")','Top Songs View All opens the ranked grid')
+      await click('.discovery-text-button')
+      await waitFor('Boolean(document.querySelector("#chart-albums-title")) && !location.search.includes("view=")','Returning from View All restores both chart sections')
+      await click('.chart-section:last-of-type .discovery-text-button')
+      await waitFor('location.search.includes("view=albums") && document.querySelectorAll(".music-card-grid .albums").length===8','Top Albums View All opens the ranked grid')
+      await click('.music-card-cover')
+      await waitFor('location.pathname==="/albums/apple_album_101" && document.querySelectorAll(".collection-track").length===3','An album opens its playable track list')
+      await click('.collection-play')
+      await waitFor('navigator.mediaSession.metadata?.title==="Test Song 101" && window.__ytPlayers.at(-1)?.state===1','Play album starts the first song')
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('navigator.mediaSession.metadata?.title==="Test Song 102" && document.querySelectorAll(".collection-track").length===3','Album completion advances without blanking the page')
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('navigator.mediaSession.metadata?.title==="Test Song 103" && navigator.mediaSession.metadata?.artist==="Second Artist"','Compilation playback resolves the next song with its own artist')
+      const samePlayer=await evaluate('window.__ytPlayers.length')
+      await click('.side-link[href="/browse"]')
+      await waitFor('location.pathname==="/browse" && document.querySelectorAll(".browse-tile").length===5','Browse opens with genre, mood, event and artist tiles')
+      assert.equal(await evaluate('window.__ytPlayers.length'),samePlayer)
+      checks.push('Discovery navigation preserves the current player')
+      await screenshot('browse-1280')
+      await click('.browse-toolbar nav button:nth-child(3)')
+      await waitFor('document.querySelectorAll(".browse-tile").length===1 && document.querySelector(".browse-tile strong")?.textContent==="Focus"','Browse mood filter displays matching collections')
+      await click('.browse-tile')
+      await waitFor('location.pathname==="/browse/mood/focus" && document.querySelector(".collection-hero h1")?.textContent==="Focus"','A mood opens its playable collection')
+      await click('.collection-play')
+      await waitFor('navigator.mediaSession.metadata?.title==="Test Song 101" && window.__ytPlayers.at(-1)?.state===1','Play collection starts its queue')
+      for (const width of [390,320]) {
+        await call('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:true})
+        await sleep(200)
+        assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true)
+        assert.equal(await evaluate('document.querySelector(".discovery-search-wrap").getBoundingClientRect().top>=document.querySelector(".discovery-header-actions").getBoundingClientRect().bottom'),true)
+        assert.equal(await evaluate('document.querySelector(".bottom-player").getBoundingClientRect().height<=116'),true)
+        assert.equal(await evaluate('document.querySelector(".collection-play").getBoundingClientRect().height>=44'),true)
+        await screenshot('collection-'+width)
+        await click('.collection-back')
+        await waitFor('Boolean(document.querySelector(".browse-grid"))','Browse returns from collection at '+width+'px')
+        assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true)
+        await screenshot('browse-'+width)
+        await click('.browse-tile.mood')
+        await waitFor('Boolean(document.querySelector(".collection-play"))','Collection remains accessible at '+width+'px')
+      }
+      await call('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false})
+      await click('.side-link[href="/browse"]')
+      await waitFor('Boolean(document.querySelector(".browse-grid"))','Browse navigation remains usable after mobile resizing')
+      await click('.browse-toolbar nav button:last-child')
+      await click('.browse-tile.artist')
+      await waitFor('location.pathname==="/player" && Boolean(document.querySelector(".artist-profile-page"))','Browse artist opens the artist profile')
+      // Remove the initial-country setup so reload verifies persistence.
+      for (const identifier of injectedScripts) await call('Page.removeScriptToEvaluateOnNewDocument',{identifier})
+      injectedScripts.length=0
+      for (const route of ['/charts','/browse','/albums/apple_album_101','/browse/mood/focus']) {
+        await call('Page.navigate',{url:origin+route})
+        await waitFor('Boolean(document.querySelector(".discovery-layout")) && !document.querySelector(".chart-skeletons,.browse-skeletons,.collection-loading")','Direct reload works for '+route)
+      }
+      await call('Page.navigate',{url:origin+'/charts'})
+      await waitFor('document.querySelector(".chart-hero h1")?.textContent==="United Kingdom"','Country choice survives direct reload')
+      for (const width of [390,320]) {
+        await call('Emulation.setDeviceMetricsOverride',{width,height:844,deviceScaleFactor:1,mobile:true})
+        await sleep(100)
+        assert.equal(await evaluate('document.documentElement.scrollWidth<=innerWidth'),true)
+        assert.equal(await evaluate('document.querySelector(".discovery-search-wrap").getBoundingClientRect().top>=document.querySelector(".discovery-header-actions").getBoundingClientRect().bottom'),true)
+        await screenshot('charts-'+width)
+        checks.push('Charts has a clear header and no overflow at '+width+'px')
+      }
+      await call('Emulation.setDeviceMetricsOverride',{width:1280,height:900,deviceScaleFactor:1,mobile:false})
+      await evaluate(`fetch('${origin}/__audit/recover?discovery=fail')`)
+      await click('.chart-genres button:last-child')
+      await waitFor('Boolean(document.querySelector(".discovery-empty[role=alert]"))','A chart failure has an error state')
+      await click('.discovery-empty[role=alert] button')
+      await waitFor('document.querySelectorAll(".music-card.songs").length===8 && !document.querySelector(".discovery-empty[role=alert]")','Retry refreshes the failed chart')
+      await click('.discovery-search input')
+      await setInput('.discovery-search input','offline')
+      await waitFor('document.querySelector(".discovery-suggestions")?.textContent.includes("temporarily unavailable")','Search failures leave a usable search field')
+      await setInput('.discovery-search input','Test')
+      await waitFor('document.querySelectorAll(".discovery-suggestions [role=option]").length===4 && !document.querySelector(".discovery-suggestions")?.textContent.includes("temporarily unavailable")','New search clears the previous failure')
+      await call('Input.dispatchKeyEvent',{type:'keyDown',key:'Enter',code:'Enter',windowsVirtualKeyCode:13})
+      await waitFor('location.pathname==="/player"','Enter opens the first search result')
+      assert.deepEqual(errors,[])
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'discovery'},null,2))
+      return
+    }
     if (recoveryMode) {
       await waitFor('Boolean(document.querySelector("[data-player-recovery]"))', 'Unexpected render errors show recovery instead of a blank page')
       await evaluate('window.__forceRenderFailure=false')
@@ -290,6 +428,37 @@ async function run() {
     if (youtubeMode) {
       await waitFor('location.pathname==="/player" && window.__ytPlayers?.at(-1)?.state===1', 'YouTube source starts')
       await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Artist queue loads before completion')
+      if (feedbackMode) {
+        const originalPlayer = await evaluate('window.__ytPlayers.length')
+        await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+        await click('.player-feedback')
+        await waitFor('Boolean(document.querySelector(".feedback-panel"))', 'Recommendation options open from the compact phone player')
+        await click('.feedback-choice')
+        await waitFor('document.querySelectorAll(".feedback-choice").length===3', 'Song, artist and known-style feedback choices are available')
+        await click('.feedback-choice')
+        await waitFor('!document.querySelector(".feedback-panel") && document.querySelector(".feedback-toast")?.textContent.includes("More like")', 'More like this saves and provides Undo')
+        assert.equal(preferences.get('track:101')?.value, 1)
+        assert.equal(await evaluate('window.__ytPlayers.length'), originalPlayer)
+        assert.equal(await evaluate('window.__ytPlayers.at(-1).state'), 1)
+        checks.push('Feedback keeps the same YouTube player running')
+        await click('.feedback-toast button')
+        await waitFor('document.querySelector(".feedback-toast")?.textContent.includes("Preference restored")', 'Undo restores the earlier song preference')
+        assert.equal(preferences.get('track:101')?.value, 0)
+        await click('.feedback-toast button:last-child')
+        await click('.player-feedback')
+        await waitFor('Boolean(document.querySelector(".feedback-panel"))', 'Feedback can be opened again')
+        await click('.feedback-choice:nth-of-type(2)')
+        await waitFor('document.querySelector(".feedback-prompt")?.textContent.includes("less")', 'Less like this offers an explicit scope choice')
+        await click('[data-feedback-scope="artist"]')
+        await waitFor('document.querySelector(".feedback-toast")?.textContent.includes("Less like")', 'Less from this artist saves successfully')
+        assert.equal(preferences.get('artist:test artist')?.value, -1)
+        assert.equal(await evaluate('document.querySelector(".bottom-player").getBoundingClientRect().height<=116'), true)
+        assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth'), true)
+        checks.push('Feedback preserves the compact player height and phone width')
+        assert.deepEqual(errors, [])
+        console.log(JSON.stringify({passed:checks.length,checks,mode:'feedback'},null,2))
+        return
+      }
       if (autoplayAuditMode) {
         await evaluate('window.__ytPlayers.at(-1).finish()')
         await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Test Song 102" && window.__ytPlayers.at(-1).state===1', 'Original queue continues before radio')

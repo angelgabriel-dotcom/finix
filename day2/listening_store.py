@@ -1,10 +1,12 @@
 """Per-account listening signals and recommendation exposure, stored in SQLite."""
 from __future__ import annotations
 import os
+import json
 from pathlib import Path
 import sqlite3
 import threading
 import time
+import uuid
 from project_env import load_project_env
 
 load_project_env()
@@ -34,6 +36,12 @@ def connection():
             CREATE TABLE IF NOT EXISTS recommendation_exposure (
                 account TEXT NOT NULL, track_id TEXT NOT NULL, served_at INTEGER NOT NULL,
                 PRIMARY KEY(account, track_id)
+            );
+            CREATE TABLE IF NOT EXISTS recommendation_feedback (
+                account TEXT NOT NULL, scope TEXT NOT NULL, target TEXT NOT NULL,
+                track_id TEXT NOT NULL, value INTEGER NOT NULL CHECK(value IN (-1,0,1)),
+                features TEXT NOT NULL, revision TEXT NOT NULL, updated_at INTEGER NOT NULL,
+                PRIMARY KEY(account, scope, target)
             );
         """)
         _db.commit()
@@ -67,7 +75,38 @@ def profile(account, *, now=None):
             FROM listening_events WHERE account=? AND created_at >= ? GROUP BY track_id
         """, (account, timestamp - 180 * 86400)).fetchall()
         exposure = connection().execute("SELECT track_id,served_at FROM recommendation_exposure WHERE account=?", (account,)).fetchall()
-    return {"tracks": {row["track_id"]: dict(row) for row in rows}, "exposure": {row["track_id"]: row["served_at"] for row in exposure}}
+    return {"tracks": {row["track_id"]: dict(row) for row in rows}, "exposure": {row["track_id"]: row["served_at"] for row in exposure}, "feedback": feedback_records(account)}
+
+def feedback_records(account):
+    with _lock:
+        rows = connection().execute("SELECT scope,target,track_id,value,features,revision,updated_at FROM recommendation_feedback WHERE account=? ORDER BY updated_at DESC", (account,)).fetchall()
+    result = []
+    for row in rows:
+        try: features = json.loads(row["features"])
+        except (TypeError, ValueError): features = {}
+        result.append({**dict(row), "features": features if isinstance(features, dict) else {}})
+    return result
+
+class FeedbackConflict(ValueError):
+    pass
+
+def record_feedback(account, scope, target, track_id, value, features, *, expected_revision=None, now=None):
+    if scope not in {"track", "artist", "style"} or type(value) is not int or value not in {-1, 0, 1}:
+        raise ValueError("Invalid recommendation feedback")
+    timestamp = int(time.time() if now is None else now)
+    with _lock:
+        db = connection()
+        previous = db.execute("SELECT value,revision FROM recommendation_feedback WHERE account=? AND scope=? AND target=?", (account, scope, target)).fetchone()
+        if expected_revision is not None and (previous is None or previous["revision"] != expected_revision):
+            raise FeedbackConflict("Your preference has changed. The latest choice was kept.")
+        revision = uuid.uuid4().hex
+        db.execute("""INSERT INTO recommendation_feedback VALUES(?,?,?,?,?,?,?,?)
+            ON CONFLICT(account,scope,target) DO UPDATE SET track_id=excluded.track_id,value=excluded.value,
+            features=excluded.features,revision=excluded.revision,updated_at=excluded.updated_at""",
+            (account, scope, target, track_id, value, json.dumps(features), revision, timestamp))
+        db.commit()
+    return {"scope": scope, "target": target, "track_id": track_id, "value": value, "features": features,
+        "revision": revision, "updated_at": timestamp, "previous_value": previous["value"] if previous else 0}
 
 def record_exposure(account, track_ids, *, now=None):
     timestamp = int(time.time() if now is None else now)

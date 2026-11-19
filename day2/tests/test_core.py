@@ -16,6 +16,8 @@ for _source in Path(__file__).resolve().parents[1].glob("*.py"):
     shutil.copy2(_source, _isolated / _source.name)
 os.environ.update(JWT_SECRET="isolated-test-secret-for-regression-checks", FINIX_AUTH_DB=str(_isolated / "auth.sqlite3"), FINIX_SEARCH_DB=str(_isolated / "search.sqlite3"), FINIX_LISTENING_DB=str(_isolated / "listening.sqlite3"), FINIX_HLS_DIR=str(_isolated / "hls"), FINIX_R2_BUCKET="", FINIX_HLS_PUBLIC_BASE_URL="", YOUTUBE_DATA_API_KEY="", YOUTUBE_API_KEY="", GENIUS_TOKEN="")
 sys.path.insert(0, str(_isolated))
+(_isolated / "frontend" / "dist").mkdir(parents=True)
+(_isolated / "frontend" / "dist" / "index.html").write_text("<!doctype html><title>Finix test app</title>")
 import search_index
 import listening_store
 import recommendations
@@ -62,6 +64,73 @@ class CoreTests(unittest.TestCase):
         self.assertEqual(saved["mood"], "calm")
         self.assertEqual(saved["artist"]["id"], "1")
         self.assertEqual(search_index.search_catalog("artist")["tracks"][0]["energy"], .4)
+
+    def test_feedback_is_persistent_and_account_specific(self):
+        preference = listening_store.record_feedback("a", "track", "one", "one", -1, {"artist_name": "artist"})
+        self.assertEqual(listening_store.profile("a")["feedback"][0]["value"], -1)
+        self.assertEqual(listening_store.profile("b")["feedback"], [])
+        listening_store._db.close(); listening_store._db = None
+        self.assertEqual(listening_store.feedback_records("a")[0]["revision"], preference["revision"])
+
+    def test_feedback_undo_cannot_overwrite_a_newer_choice(self):
+        first = listening_store.record_feedback("a", "track", "one", "one", 1, {})
+        latest = listening_store.record_feedback("a", "track", "one", "one", -1, {})
+        with self.assertRaises(listening_store.FeedbackConflict):
+            listening_store.record_feedback("a", "track", "one", "one", 0, {}, expected_revision=first["revision"])
+        restored = listening_store.record_feedback("a", "track", "one", "one", 1, {}, expected_revision=latest["revision"])
+        self.assertEqual(restored["previous_value"], -1)
+        self.assertEqual(listening_store.feedback_records("a")[0]["value"], 1)
+
+    def test_less_song_overrides_an_old_favorite(self):
+        seed = song("seed", "Artist")
+        candidates = [song("one", "Artist"), song("two", "Artist")]
+        feedback = {"scope": "track", "target": "one", "value": -1, "features": {}}
+        result = recommendations.choose_tracks(seed, candidates, {"tracks": {"one": {"likes": 5}}, "feedback": [feedback]}, "a", now=NOW)
+        self.assertEqual([track["id"] for track in result], ["two"])
+
+    def test_less_song_excludes_the_same_song_from_other_providers(self):
+        original = song("apple_track_1", "Faouzia", title="UNETHICAL")
+        search_index.upsert_tracks([original])
+        from recommendation_feedback import features_for
+        feedback = {"scope": "track", "target": original["id"], "value": -1, "features": features_for(original)}
+        candidates = [song("2", "Faouzia", title="Unethical"), song("3", "Other Artist")]
+        result = recommendations.choose_tracks(None, candidates, {"feedback": [feedback]}, "a", now=NOW)
+        self.assertEqual([track["id"] for track in result], ["3"])
+
+    def test_recent_song_is_excluded_across_provider_ids(self):
+        search_index.upsert_tracks([song("apple_track_1", "Faouzia", title="UNETHICAL")])
+        candidates = [song("2", "Faouzia", title="Unethical"), song("3", "Other Artist")]
+        result = recommendations.choose_tracks(None, candidates, {"tracks": {"apple_track_1": {"last_played": NOW - 60}}}, "a", now=NOW)
+        self.assertEqual([track["id"] for track in result], ["3"])
+
+    def test_artist_feedback_preserves_variety(self):
+        candidates = [song(str(index), f"Artist {index}") for index in range(15)] + [song("fav1", "Preferred"), song("fav2", "Preferred")]
+        feedback = {"scope": "artist", "target": "preferred", "value": 1, "features": {}}
+        result = recommendations.choose_tracks(None, candidates, {"feedback": [feedback]}, "a", limit=12, now=NOW)
+        self.assertEqual(sum(track["artist"]["name"] == "Preferred" for track in result), 2)
+        self.assertGreater(len({track["artist"]["name"] for track in result}), 5)
+        feedback["value"] = -1
+        result = recommendations.choose_tracks(None, candidates, {"feedback": [feedback]}, "a", limit=12, now=NOW)
+        self.assertLessEqual(sum(track["artist"]["name"] == "Preferred" for track in result), 1)
+
+    def test_style_feedback_uses_real_features_and_can_change_radio_direction(self):
+        seed = song("seed", "Seed", genres=["Pop"], mood="calm", bpm=100)
+        feedback = {"scope": "style", "target": "seed", "value": -1, "features": {"genres": ["pop"], "mood": "calm", "bpm": 100}}
+        other = song("other", "Other", genres=["Rock"], mood="energetic", bpm=160)
+        result = recommendations.choose_tracks(seed, [other], {"feedback": [feedback]}, "a", now=NOW)
+        self.assertEqual([track["id"] for track in result], ["other"])
+
+    def test_feedback_api_validates_scopes_and_private_responses(self):
+        from pydantic import ValidationError
+        search_index.upsert_tracks([song("one", "Artist")])
+        request = main.Request({"type": "http", "client": ("127.0.0.1", 1), "headers": []})
+        response = main.get_recommendation_feedback(request, "one", "a")
+        self.assertEqual(response.headers["cache-control"], "no-store")
+        self.assertEqual(json.loads(response.body)["available_scopes"], ["track", "artist"])
+        with self.assertRaises(ValidationError): main.RecommendationFeedback(track_id="one", scope="artist", value=True)
+        with self.assertRaises(main.HTTPException) as error:
+            main.set_recommendation_feedback(main.RecommendationFeedback(track_id="one", scope="style", value=1), request, "a")
+        self.assertEqual(error.exception.status_code, 422)
 
     def test_events_are_idempotent_and_private(self):
         event = ("a@example.test", "one", "session-one", "listen", 40, 200, "hls")
