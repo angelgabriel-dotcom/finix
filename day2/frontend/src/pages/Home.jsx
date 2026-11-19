@@ -3,6 +3,7 @@ import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { useMusic } from "../music_context"
 import { API_BASE_URL } from "../api"
+import { normalizeTracks, normalizeArtists, normalizeHistory } from "../track_data"
 import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
 import { useMobileSidebar } from "../components/use_mobile_sidebar"
 import "./Home.css"
@@ -24,7 +25,7 @@ function durationLabel(seconds) {
 function mergeArtists(primary = [], fallback = []) {
   const merged = []
   const seen = new Set()
-  for (const artist of [...primary, ...fallback]) {
+  for (const artist of [...normalizeArtists(primary), ...normalizeArtists(fallback)]) {
     const key = artist.name?.trim().toLocaleLowerCase()
     if (!key || seen.has(key)) continue
     seen.add(key)
@@ -63,7 +64,7 @@ function localSearchResults(query, tracks = [], artists = []) {
 function readHistory(account) {
   try {
     const saved = JSON.parse(localStorage.getItem(`${HISTORY_KEY}:${account}`) || "[]")
-    return Array.isArray(saved) ? saved : []
+    return normalizeHistory(saved)
   } catch {
     return []
   }
@@ -132,7 +133,7 @@ export default function Home() {
       })
       .then(data => {
         if (!active) return
-        const chart = Array.isArray(data) ? data.filter(track => track.title && track.artist?.name) : []
+        const chart = normalizeTracks(data)
         const byName = new Map()
         chart.forEach(track => {
           if (!byName.has(track.artist.name)) {
@@ -162,7 +163,7 @@ export default function Home() {
     const controller = new AbortController()
     fetch(`${API_BASE_URL}/recommendations?limit=12`, { headers: { Authorization: `Bearer ${token}` }, signal: controller.signal })
       .then(response => { if (!response.ok) throw new Error("Recommendations unavailable"); return response.json() })
-      .then(data => { if (!controller.signal.aborted) setRecommendationResult({ key: recommendationKey, tracks: Array.isArray(data.tracks) ? data.tracks : [], error: false }) })
+      .then(data => { if (!controller.signal.aborted) setRecommendationResult({ key: recommendationKey, tracks: normalizeTracks(data?.tracks), error: false }) })
       .catch(error => { if (error.name !== "AbortError") setRecommendationResult({ key: recommendationKey, tracks: [], error: true }) })
     return () => controller.abort()
   }, [token, loading, recommendationKey])
@@ -187,10 +188,11 @@ export default function Home() {
           return response.json()
         })
         .then(data => {
+          if (controller.signal.aborted) return
           setSearchResults(current => ({
             ...current,
-            tracks: Array.isArray(data.tracks) && data.tracks.length ? data.tracks : current.tracks,
-            artists: mergeArtists(current.artists, Array.isArray(data.artists) ? data.artists : []),
+            tracks: normalizeTracks(data?.tracks).length ? normalizeTracks(data.tracks) : current.tracks,
+            artists: mergeArtists(current.artists, normalizeArtists(data?.artists)),
           }))
         })
       const artistResults = fetch(`${API_BASE_URL}/artist-search-live?name=${encodeURIComponent(query)}`, { signal: controller.signal })
@@ -199,7 +201,8 @@ export default function Home() {
           return response.json()
         })
         .then(data => {
-          const artists = Array.isArray(data) ? data : []
+          if (controller.signal.aborted) return
+          const artists = normalizeArtists(data)
           setSearchResults(current => ({ ...current, artists: mergeArtists(artists, current.artists) }))
         })
       Promise.allSettled([localResults, artistResults]).then(outcomes => {

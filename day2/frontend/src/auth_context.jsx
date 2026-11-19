@@ -19,7 +19,7 @@ function readStored() {
     // drop expired tokens (JWT payload is the middle part)
     const payload = tokenPayload(saved.token)
     if (payload.exp && payload.exp * 1000 < Date.now()) return null
-    return saved
+    return { token: saved.token, email: typeof saved.email === "string" ? saved.email : (typeof payload.sub === "string" ? payload.sub : "") }
   } catch {
     return null
   }

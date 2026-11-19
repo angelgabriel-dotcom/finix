@@ -2,6 +2,7 @@
 
 import json
 import logging
+import math
 import os
 import sqlite3
 import threading
@@ -113,13 +114,21 @@ def upsert_tracks(tracks: list[dict]) -> int:
     """Add/update catalog records; repeated chart refreshes are idempotent."""
     rows = []
     for track in tracks:
-        artist = track.get("artist") or {}
-        title = str(track.get("title") or "").strip()
-        name = str(artist.get("name") or "").strip()
-        track_id = str(track.get("id") or "").strip()
+        if not isinstance(track, dict): continue
+        artist = track.get("artist") if isinstance(track.get("artist"), dict) else {}
+        if not isinstance(track.get("title"), str) or not isinstance(artist.get("name"), str): continue
+        title = track["title"].strip()
+        name = artist["name"].strip()
+        raw_id = track.get("id")
+        track_id = str(raw_id).strip() if isinstance(raw_id, (str, int)) and not isinstance(raw_id, bool) else ""
+        try:
+            duration = float(track.get("duration") or 0)
+            duration = int(duration) if math.isfinite(duration) and 0 <= duration <= 86400 else 0
+        except (TypeError, ValueError):
+            duration = 0
         if not track_id or not title or not name:
             continue
-        rows.append((track_id, title, name, int(track.get("duration") or 0),
+        rows.append((track_id, title, name, duration,
                      str(track.get("image") or ""), str(artist.get("image") or ""),
                      str(track.get("preview") or ""), json.dumps(track_metadata(track))))
     if not rows:

@@ -168,6 +168,34 @@ class CoreTests(unittest.TestCase):
             offline = asyncio.run(main.discover_tracks(request, "Gospel"))
         self.assertEqual([track["id"] for track in offline], ["gospel"])
 
+    def test_malformed_provider_data_is_safe(self):
+        for payload in [None, [], {"title": {}, "artist": [], "album": True}, {"id": "bad", "title": "Title", "artist": {"name": {}}, "album": {"genres": {"data": [None, 1, {"name": [], "id": {}}]}}}]:
+            track = recommendations.provider_track(payload)
+            self.assertIsInstance(track["title"], str)
+            self.assertIsInstance(track["artist"]["name"], str)
+            self.assertIsInstance(track["genres"], list)
+        self.assertEqual(recommendations.choose_tracks(None, [None, {"id": "bad", "title": {}, "artist": []}], {}, "audit"), [])
+
+    def test_malformed_hls_pointer_uses_provider_fallback(self):
+        root = Path(self.data.name) / "media"
+        track_root = root / "owned"
+        track_root.mkdir(parents=True)
+        request = main.Request({"type": "http", "scheme": "https", "server": ("finix.example", 443), "path": "/resolve-track", "client": ("127.0.0.1", 1), "headers": []})
+        for pointer in [[], {"version": 123}, {"version": "v1", "storage": {}}]:
+            (track_root / "current.json").write_text(json.dumps(pointer))
+            with patch.object(main, "HLS_ROOT", root), patch.object(main, "_youtube_embed_source", new=AsyncMock(return_value=None)), patch.object(main, "_deezer_preview_source", new=AsyncMock(return_value={"type": "preview", "url": "https://example.test/audio.mp3"})):
+                result = asyncio.run(main.resolve_track(request, query="Artist Title", track_id="owned", duration=200, preview_only=False, current_user="pointer-audit"))
+            self.assertEqual(result["type"], "preview")
+
+    def test_radio_exclusions_are_bounded(self):
+        from pydantic import ValidationError
+        with self.assertRaises(ValidationError): main.RadioRequest(seed_id="seed", exclude=["x" * 1000])
+
+    def test_catalog_drops_malformed_records_and_invalid_durations(self):
+        count = search_index.upsert_tracks([None, {"id": "bad", "title": {}, "artist": []}, song("valid", "Artist", duration=float("inf"))])
+        self.assertEqual(count, 1)
+        self.assertEqual(search_index.catalog_track_by_id("valid")["duration"], 0)
+
     def test_event_model_rejects_invalid_values(self):
         from pydantic import ValidationError
         with self.assertRaises(ValidationError): main.ListeningEvent(track_id="one", session_id="session-one", event="listen", listened_seconds=float("nan"), duration=200, source_type="hls")

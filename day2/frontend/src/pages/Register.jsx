@@ -2,6 +2,7 @@ import { useState } from "react"
 import { useNavigate } from "react-router-dom"
 import VerifyAnimation from "../components/verifyanimation"
 import { API_BASE_URL } from "../api"
+import { apiErrorMessage } from "../utils"
 import "./Register.css"
 
 export default function Register() {
@@ -38,16 +39,16 @@ export default function Register() {
   const handleRegister = async event => {
     event.preventDefault()
     const data = await post("/register", { email, password })
-    if (data.status === "verification_sent") setStep("verify")
-    else if (data.status === "registered") finish()
-    else setMessage(data.detail || data.message || "Registration failed")
+    if (data?.status === "verification_sent") setStep("verify")
+    else if (data?.status === "registered") finish()
+    else setMessage(apiErrorMessage(data, "Registration failed"))
   }
 
   const handleVerify = async event => {
     event.preventDefault()
     const data = await post("/verify", { email, code })
-    if (data.status === "registered") finish()
-    else setMessage(data.detail || data.message || "Verification failed")
+    if (data?.status === "registered") finish()
+    else setMessage(apiErrorMessage(data, "Verification failed"))
   }
 
   return (

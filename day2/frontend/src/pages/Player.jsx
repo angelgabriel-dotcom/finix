@@ -1,8 +1,9 @@
 import { useLocation, useNavigate } from "react-router-dom"
-import { useEffect, useState } from "react"
+import { useEffect, useMemo, useState } from "react"
 import { useMusic } from "../music_context"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
+import { normalizeArtist, normalizeTrack, normalizeTracks, text, artworkUrl, record } from "../track_data"
 import "./Player.css"
 
 function PlayIcon() {
@@ -23,9 +24,9 @@ function TrackRow({ track, index, onPlay }) {
 
 export default function Player() {
   const { state, key: navigationKey } = useLocation()
-  const artist = state?.artist
-  const requestedQueue = state?.queue
-  const requestedSong = state?.song
+  const artist = useMemo(() => normalizeArtist(state?.artist), [state?.artist])
+  const requestedQueue = useMemo(() => state?.queue === undefined ? undefined : normalizeTracks(state.queue, artist), [state, artist])
+  const requestedSong = useMemo(() => normalizeTrack(state?.song, artist), [state?.song, artist])
   const requestedSongId = requestedSong?.id
   const requestedSongTitle = requestedSong?.title
   const requestedSongDuration = requestedSong?.duration
@@ -72,14 +73,17 @@ export default function Player() {
       params.set("recent_exclude", exclusions)
     }
     const deezerId = artist.deezerId || (String(artist.id || "").match(/^\d+$/) ? artist.id : "")
-    if (deezerId) params.set("artist_id", deezerId)
+    if (/^\d+$/.test(String(deezerId))) params.set("artist_id", deezerId)
 
     fetch(`${API_BASE_URL}/artist-profile?${params}`, { signal: controller.signal })
       .then(response => {
         if (!response.ok) throw new Error("Could not load artist profile")
         return response.json()
       })
-      .then(data => {
+      .then(payload => {
+        if (controller.signal.aborted) return
+        const raw = record(payload)
+        const data = { ...raw, artist: normalizeArtist(raw.artist, artist), trending: normalizeTracks(raw.trending, artist), recent: normalizeTracks(raw.recent, artist), bio: text(raw.bio, 2000), bio_source: artworkUrl(raw.bio_source) }
         setProfileResult({ key: profileKey, data, error: false })
         try {
           localStorage.setItem(suggestionStorageKey, JSON.stringify({
@@ -114,7 +118,7 @@ export default function Player() {
     const controller = new AbortController()
     fetch(`${API_BASE_URL}/artist-bio?name=${encodeURIComponent(bioName)}`, { signal: controller.signal })
       .then(response => response.ok ? response.json() : { bio: "", bio_source: "" })
-      .then(data => setBioResult({ key: profileKey, data }))
+      .then(data => { if (!controller.signal.aborted) setBioResult({ key: profileKey, data: { bio: text(data?.bio, 2000), bio_source: artworkUrl(data?.bio_source) } }) })
       .catch(error => {
         if (error.name !== "AbortError") setBioResult({ key: profileKey, data: { bio: "", bio_source: "" } })
       })

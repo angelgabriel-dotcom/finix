@@ -14,17 +14,39 @@ from search_index import catalog_track_by_id, catalog_tracks, upsert_tracks
 _pool_cache = {}
 _pool_inflight = {}
 
+def _mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _items(value):
+    return value if isinstance(value, list) else []
+
+
+def _text(value):
+    return value.strip()[:500] if isinstance(value, str) else ""
+
+
+def _identifier(value):
+    return str(value)[:80] if isinstance(value, (str, int)) and not isinstance(value, bool) else ""
+
+
 def provider_track(song, *, related=False):
-    artist = song.get("artist") or {}
-    album = song.get("album") or {}
-    genres = (album.get("genres") or {}).get("data", []) if isinstance(album.get("genres"), dict) else []
-    return {"id": str(song.get("id", "")), "title": song.get("title", ""), "duration": song.get("duration", 0),
-        "preview": song.get("preview", ""), "image": album.get("cover_xl") or album.get("cover_big") or album.get("cover_medium", ""),
-        "artist": {"id": str(artist.get("id", "")), "name": artist.get("name", ""), "image": artist.get("picture_xl") or artist.get("picture_medium", "")},
-        "bpm": song.get("bpm"), "genres": [genre.get("name", "") for genre in genres if genre.get("name")],
-        "genre_ids": [str(genre["id"]) for genre in genres if genre.get("id")],
-        "release_date": song.get("release_date") or album.get("release_date", ""), "album_title": album.get("title", ""),
-        "related_artist": related,
+    song = _mapping(song)
+    artist = _mapping(song.get("artist"))
+    album = _mapping(song.get("album"))
+    genres = [_mapping(genre) for genre in _items(_mapping(album.get("genres")).get("data"))]
+    duration = _number(song.get("duration"))
+    bpm = _number(song.get("bpm"))
+    return {"id": _identifier(song.get("id")), "title": _text(song.get("title")),
+        "duration": duration if duration is not None and 0 <= duration <= 86400 else 0,
+        "preview": _text(song.get("preview")),
+        "image": _text(album.get("cover_xl")) or _text(album.get("cover_big")) or _text(album.get("cover_medium")),
+        "artist": {"id": _identifier(artist.get("id")), "name": _text(artist.get("name")), "image": _text(artist.get("picture_xl")) or _text(artist.get("picture_medium"))},
+        "bpm": bpm if bpm is not None and 0 < bpm <= 300 else None,
+        "genres": [_text(genre.get("name")) for genre in genres if _text(genre.get("name"))][:20],
+        "genre_ids": [_identifier(genre.get("id")) for genre in genres if _identifier(genre.get("id"))][:20],
+        "release_date": _text(song.get("release_date")) or _text(album.get("release_date")), "album_title": _text(album.get("title")),
+        "related_artist": bool(related),
     }
 
 def hosted_features(track):
@@ -33,7 +55,7 @@ def hosted_features(track):
     if not track_id or any(char not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for char in track_id): return track
     try:
         pointer = json.loads((root / track_id / "current.json").read_text())
-        features = pointer.get("features", {})
+        features = _mapping(pointer).get("features", {})
         if isinstance(features, dict): return {**track, **{key: features[key] for key in ("bpm", "energy", "mood", "genres", "genre_ids") if key in features}}
     except (OSError, ValueError, TypeError): pass
     return track
@@ -50,7 +72,7 @@ def tempo_distance(left, right):
     return min(abs(a - b * factor) / a for factor in (.5, 1, 2))
 
 def genre_set(track):
-    return {str(value).casefold() for value in [*(track.get("genres") or []), *(track.get("genre_ids") or [])] if value}
+    return {_text(value).casefold() for value in [*_items(track.get("genres")), *_items(track.get("genre_ids"))] if _text(value)}
 
 def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(), *, now=None):
     """Keep known mood/tempo incompatible songs out; use relationship fallback for missing features."""
@@ -66,8 +88,9 @@ def choose_tracks(seed, candidates, user_profile, account, limit=12, exclude=(),
             if known: artist_affinity[known["artist"]["name"].casefold()] = artist_affinity.get(known["artist"]["name"].casefold(), 0) + signal.get("plays", 0) + signal.get("likes", 0) * 3
     unique = {}
     for track in candidates:
+        if not isinstance(track, dict): continue
         key = str(track.get("id", ""))
-        if key and track.get("title") and (track.get("artist") or {}).get("name"):
+        if key and _text(track.get("title")) and _text(_mapping(track.get("artist")).get("name")):
             previous = unique.get(key, {})
             merged = {**previous, **{name: value for name, value in track.items() if value is not None and value != "" and value != []}}
             merged["artist"] = {**previous.get("artist", {}), **{name: value for name, value in track["artist"].items() if value}}
@@ -151,13 +174,13 @@ async def fetch_pool(seed):
             resolved_id = artist_id
             if not resolved_id.isdigit():
                 lookup = await get("search/artist", {"q": (seed.get("artist") or {}).get("name", ""), "limit": 5})
-                exact = next((item for item in lookup.get("data", []) if item.get("name", "").casefold() == (seed.get("artist") or {}).get("name", "").casefold()), None)
+                exact = next((item for item in _items(lookup.get("data")) if isinstance(item, dict) and _text(item.get("name")).casefold() == (seed.get("artist") or {}).get("name", "").casefold()), None)
                 resolved_id = str(exact.get("id", "")) if exact else ""
             if resolved_id.isdigit():
                 top, related = await asyncio.gather(get(f"artist/{resolved_id}/top", {"limit": 50}), get(f"artist/{resolved_id}/related", {"limit": 8}))
-                tracks.extend(provider_track(song, related=True) for song in top.get("data", []) if isinstance(song, dict))
-                batches = await asyncio.gather(*(get(f"artist/{item['id']}/top", {"limit": 20}) for item in related.get("data", [])[:8] if str(item.get("id", "")).isdigit()))
-                for batch in batches: tracks.extend(provider_track(song, related=True) for song in batch.get("data", []) if isinstance(song, dict))
+                tracks.extend(provider_track(song, related=True) for song in _items(top.get("data")) if isinstance(song, dict))
+                batches = await asyncio.gather(*(get(f"artist/{item['id']}/top", {"limit": 20}) for item in _items(related.get("data"))[:8] if isinstance(item, dict) and str(item.get("id", "")).isdigit()))
+                for batch in batches: tracks.extend(provider_track(song, related=True) for song in _items(batch.get("data")) if isinstance(song, dict))
             # Detail responses supply provider BPM and album genres when available.
             needs = [seed, *(track for track in tracks if not track.get("bpm") or not genre_set(track))]
             need_details = list({str(track.get("id", "")): track for track in needs if str(track.get("id", "")).isdigit()}.values())[:24]

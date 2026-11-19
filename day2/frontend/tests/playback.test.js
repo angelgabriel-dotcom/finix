@@ -24,7 +24,9 @@ test("a slower old selection cannot replace a newer track", async () => {
   const pending = []
   const player = controller(() => new Promise(resolve => pending.push(resolve)))
   const old = player.playTrack(track("old"))
+  await tick()
   const current = player.playTrack(track("new"))
+  await tick()
   pending[1](response(source("new")))
   assert.equal(await current, true)
   pending[0](response(source("old")))
@@ -37,6 +39,7 @@ test("logout/stop invalidates a pending source", async () => {
   let resolve
   const player = controller(() => new Promise(done => { resolve = done }))
   const pending = player.playTrack(track("one"))
+  await tick()
   player.stop()
   resolve(response(source("one")))
   assert.equal(await pending, false)
@@ -96,6 +99,7 @@ test("a late radio response cannot replace an explicit queue", async () => {
   const player = controller(url => url === "/radio" ? new Promise(resolve => { finishRadio = resolve }) : Promise.resolve(response(source("seed"))))
   await player.playTrack(track("seed"))
   player.setAutoplay(true)
+  await tick()
   const pending = player.radioRequest
   player.setQueue([track("seed"), track("chosen")], 0, track("seed"))
   finishRadio(response({ tracks: [track("stale-radio")] }))
@@ -116,6 +120,7 @@ test("seeking is not counted as listening and milestones are idempotent", async 
   player.reportProgress(150, 200)
   assert.equal(player.session.heard, 1)
   for (let time = 151; time < 183; time += 1) { now += 1000; player.reportProgress(time, 200) }
+  await tick()
   assert.equal(events.filter(event => event.event === "listen").length, 1)
   assert.equal(events.filter(event => event.event === "start").length, 1)
   assert.ok(events.find(event => event.event === "listen").listened_seconds <= 31)
@@ -216,4 +221,127 @@ test("long radio sessions prune old queue entries while keeping the current curs
   assert.ok(player.state.playbackQueue.length < 200)
   assert.equal(player.state.playbackQueue[player.state.queueIndex].id, "204")
   assert.equal(player.state.playbackQueue.at(-1).id, "radio")
+})
+
+test("malformed radio entries never enter the playback queue", async () => {
+  const invalid = [null, 42, { id: "bad", title: { text: "bad" }, artist: { name: "Artist" } }, { id: "bad2", title: "Title", artist: { name: {} } }]
+  const player = controller(url => Promise.resolve(response(url === "/radio" ? { tracks: [...invalid, track("good")] } : source("seed"))))
+  await player.playTrack(track("seed"))
+  player.setAutoplay(true)
+  await player.ensureRadio()
+  assert.deepEqual(player.state.playbackQueue.map(trackKey), ["seed", "good"])
+})
+
+test("malformed saved tracks and non-finite positions are discarded", () => {
+  const storage = { getItem: () => JSON.stringify({ track: { title: {}, artist: { name: "Artist" } }, queue: [null, track("valid")], position: "Infinity" }), setItem: () => {} }
+  const player = controller(() => Promise.resolve(response({})), { storage })
+  assert.equal(player.state.currentTrack, null)
+  assert.equal(player.state.position, 0)
+  assert.equal(player.state.playbackQueue.length, 1)
+})
+
+test("failed optional listening telemetry cannot break song completion", async () => {
+  const player = controller(url => { if (url === "/listening-events") throw new Error("telemetry unavailable"); return Promise.resolve(response(source("one"))) })
+  const queue = [track("one"), track("two")]
+  await player.playTrack(queue[0], { queue, index: 0 })
+  player.reportPlaying()
+  await player.ended()
+  await tick()
+  assert.equal(player.state.currentTrack.id, "two")
+})
+
+test("listening events retain the original track and session after a transition", async () => {
+  const events = []
+  const player = controller((url, options) => { if (url === "/listening-events") events.push(JSON.parse(options.body)); return Promise.resolve(response(source("one"))) })
+  await player.playTrack(track("one"))
+  const originalSession = player.session.id
+  player.reportPlaying()
+  await player.playTrack(track("two"))
+  await tick()
+  const skip = events.find(event => event.event === "skip")
+  assert.equal(skip.track_id, "one")
+  assert.equal(skip.session_id, originalSession)
+})
+
+test("pausing while a source resolves remains paused when it becomes ready", async () => {
+  let complete
+  let plays = 0
+  const player = controller(() => new Promise(resolve => { complete = resolve }))
+  player.setDriver({ play: () => { plays += 1 }, pause: () => {}, seek: () => {} })
+  const pending = player.playTrack(track("one"))
+  await tick()
+  player.pause()
+  complete(response(source("one")))
+  await pending
+  player.reportReady()
+  await tick()
+  assert.equal(player.shouldPlay, false)
+  assert.equal(plays, 0)
+})
+
+test("player command errors leave a usable state", async () => {
+  const player = controller(() => Promise.resolve(response(source("one"))))
+  await player.playTrack(track("one"))
+  player.setDriver({ play: () => { throw new Error("removed player") }, pause: () => { throw new Error("removed player") }, seek: () => { throw new Error("removed player") } })
+  await player.play()
+  assert.match(player.state.playbackError, /start audio/)
+  assert.doesNotThrow(() => player.pause())
+  assert.doesNotThrow(() => player.seek(10))
+  assert.doesNotThrow(() => player.stop())
+})
+
+test("source and radio requests time out instead of leaving permanent loading", async () => {
+  const never = (_url, options) => new Promise((_resolve, reject) => options.signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true }))
+  const player = controller(never, { requestTimeout: 10, radioTimeout: 10 })
+  assert.equal(await player.playTrack(track("one")), false)
+  assert.equal(player.state.resolving, false)
+  assert.match(player.state.playbackError, /too long/)
+  player.update({ currentTrack: track("one") })
+  player.setAutoplay(true)
+  await player.ensureRadio()
+  assert.equal(player.state.radioLoading, false)
+  assert.match(player.state.radioError, /too long/)
+})
+
+test("an interrupted navigation can retry without replaying completed selections", async () => {
+  const pending = []
+  const player = controller(() => new Promise(resolve => pending.push(resolve)))
+  const first = player.playNavigationTrack(track("one"), "route-one", {})
+  await tick()
+  player.cancelRequests()
+  const second = player.playNavigationTrack(track("one"), "route-one", {})
+  await tick()
+  pending[1](response(source("one")))
+  assert.equal(await second, true)
+  pending[0](response(source("one")))
+  assert.equal(await first, false)
+  assert.equal(await player.playNavigationTrack(track("one"), "route-one", {}), false)
+})
+
+test("API validation errors are converted to renderable messages", async () => {
+  const { apiErrorMessage } = await import("../src/utils.js")
+  assert.equal(apiErrorMessage({ detail: [{ msg: "Password is too long", input: "secret" }] }), "Password is too long")
+  assert.equal(apiErrorMessage({ detail: {} }, "Try again"), "Try again")
+  assert.equal(apiErrorMessage(null, "Try again"), "Try again")
+})
+
+test("invalid source payloads cannot replace a playing track", async () => {
+  const player = controller(url => Promise.resolve(response(url.includes("track_id=bad") ? { type: "youtube", url: {} } : source("good"))))
+  await player.playTrack(track("good"))
+  assert.equal(await player.playTrack(track("bad")), false)
+  assert.equal(player.state.currentTrack.id, "good")
+})
+
+test("losing authentication clears a pending radio loading indicator", async () => {
+  let finish
+  const player = controller(url => url === "/radio" ? new Promise(resolve => { finish = resolve }) : Promise.resolve(response(source("one"))))
+  await player.playTrack(track("one"))
+  player.setAutoplay(true)
+  await tick()
+  const pending = player.radioRequest
+  player.setToken("", "")
+  assert.equal(player.state.radioLoading, false)
+  finish(response({ tracks: [track("old")] }))
+  await pending
+  assert.equal(player.state.playbackQueue.some(track => track.id === "old"), false)
 })

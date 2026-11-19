@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
+import { normalizeTracks, normalizeArtists } from "../track_data"
 import { MobileSidebarBackdrop, MobileSidebarClose, MobileSidebarToggle } from "../components/mobile_sidebar"
 import { useMobileSidebar } from "../components/use_mobile_sidebar"
 import "./Discover.css"
@@ -23,7 +24,7 @@ function PlayIcon() {
 function mergeArtists(primary = [], fallback = []) {
   const merged = []
   const seen = new Set()
-  for (const artist of [...primary, ...fallback]) {
+  for (const artist of [...normalizeArtists(primary), ...normalizeArtists(fallback)]) {
     const key = artist.name?.trim().toLocaleLowerCase()
     if (!key || seen.has(key)) continue
     seen.add(key)
@@ -83,7 +84,7 @@ export default function Discover() {
       })
       .then(data => {
         if (!alive) return
-        const list = Array.isArray(data) ? data.filter(track => track.title && track.artist?.name) : []
+        const list = normalizeTracks(data)
         const artistMap = new Map()
         list.forEach(track => {
           const name = track.artist.name
@@ -131,9 +132,10 @@ export default function Discover() {
           return response.json()
         })
         .then(data => {
+          if (controller.signal.aborted) return
           setSearchResults(current => ({
-            tracks: Array.isArray(data.tracks) && data.tracks.length ? data.tracks : current.tracks,
-            artists: mergeArtists(current.artists, Array.isArray(data.artists) ? data.artists : []),
+            tracks: normalizeTracks(data?.tracks).length ? normalizeTracks(data.tracks) : current.tracks,
+            artists: mergeArtists(current.artists, normalizeArtists(data?.artists)),
           }))
         })
 
@@ -143,9 +145,10 @@ export default function Discover() {
           return response.json()
         })
         .then(data => {
+          if (controller.signal.aborted) return
           setSearchResults(current => ({
             ...current,
-            artists: mergeArtists(Array.isArray(data) ? data : [], current.artists),
+            artists: mergeArtists(normalizeArtists(data), current.artists),
           }))
         })
 

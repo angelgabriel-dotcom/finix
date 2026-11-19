@@ -10,7 +10,7 @@ import threading
 import time
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import quote, urlparse
 
 import httpx
@@ -557,12 +557,14 @@ async def resolve_track(
         pointer_path = package_root / track_id / "current.json"
         try:
             pointer = json.loads(pointer_path.read_text(encoding="utf-8"))
+            if not isinstance(pointer, dict):
+                raise ValueError("Invalid HLS package pointer")
             version = pointer.get("version", "")
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", version):
+            if not isinstance(version, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,80}", version):
                 raise ValueError("Invalid HLS package version")
             manifest = package_root / track_id / version / "index.m3u8"
             storage = pointer.get("storage", "local")
-            if storage not in {"local", "r2"}:
+            if not isinstance(storage, str) or storage not in {"local", "r2"}:
                 raise ValueError("Invalid HLS storage type")
             local_manifest_exists = manifest.is_file()
             if storage == "r2" and HLS_PUBLIC_BASE_URL:
@@ -1276,7 +1278,7 @@ class ListeningEvent(BaseModel):
 
 class RadioRequest(BaseModel):
     seed_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9_-]+$")
-    exclude: list[str] = Field(default_factory=list, max_length=200)
+    exclude: list[Annotated[str, Field(min_length=1, max_length=80)]] = Field(default_factory=list, max_length=200)
     limit: int = Field(default=12, ge=1, le=30)
 
 

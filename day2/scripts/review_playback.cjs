@@ -8,6 +8,9 @@ const origin = process.env.FINIX_REVIEW_URL || 'http://127.0.0.1:4188'
 const port = process.env.FINIX_REVIEW_PORT || '9252'
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 const checks = []
+const youtubeMode = process.argv.includes('--youtube')
+const recoveryMode = process.argv.includes('--recover')
+const metadataMode = process.argv.includes('--metadata')
 function prepareFixtures(root) {
   if (!fs.existsSync(path.join(root, 'index.html'))) throw new Error('Build the frontend before running browser checks')
   const wav = path.join(root, 'test-tone.wav')
@@ -82,6 +85,11 @@ async function run() {
   const radio = [fixtureTrack(201, 'Related Artist'), fixtureTrack(202, 'Fresh Artist')]
   const apiRequests = []
   const errors = []
+  const injectedScripts = []
+  const inject = async params => {
+    const result = await call('Page.addScriptToEvaluateOnNewDocument', params)
+    injectedScripts.push(result.identifier)
+  }
   socket.addEventListener('message', async event => {
     const message = JSON.parse(event.data)
     if (message.id) {
@@ -91,7 +99,8 @@ async function run() {
       if (message.error) job.reject(new Error(message.error.message)); else job.resolve(message.result)
       return
     }
-    if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.text)
+    if (message.method === 'Runtime.exceptionThrown') errors.push(message.params.exceptionDetails.exception?.description || message.params.exceptionDetails.text)
+    if (message.method === 'Runtime.executionContextsCleared') errors.length = 0
     if (message.method !== 'Fetch.requestPaused') return
     const { requestId, request } = message.params
     const url = new URL(request.url)
@@ -103,7 +112,9 @@ async function run() {
     else if (url.pathname === '/artist-bio') body = { bio: 'A deterministic test artist biography.', bio_source: '' }
     else if (url.pathname === '/resolve-track') {
       const id = url.searchParams.get('track_id')
-      body = ['101', '201'].includes(id) ? { type: 'hls', url: `${origin}/test-hls/index.m3u8?track=${id}`, duration: 60 } : { type: 'progressive', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
+      if (url.searchParams.get('preview_only') === 'true') body = { type: 'preview', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
+      else if (youtubeMode) body = { type: 'youtube', url: `https://www.youtube.com/embed/testVid0${id}`, video_id: `testVid0${id}`, duration: 60 }
+      else body = ['101', '201'].includes(id) ? { type: 'hls', url: `${origin}/test-hls/index.m3u8?track=${id}`, duration: 60 } : { type: 'progressive', url: `${origin}/test-tone.wav?track=${id}`, duration: 60 }
     }
     else if (url.pathname === '/lyrics') body = { lyrics: 'First lyric\nSecond lyric', synced: '[00:00.00]First lyric\n[00:10.00]Second lyric', found: true }
     else if (url.pathname === '/radio') body = { tracks: radio, matching: { tempo: false, genre: true } }
@@ -111,8 +122,10 @@ async function run() {
     else if (url.pathname === '/music-search') body = { tracks: chart, artists: [chart[0].artist] }
     else if (url.pathname === '/artist-search-live') body = [chart[0].artist]
     else if (url.pathname === '/listening-events') body = { accepted: true }
-    else { await call('Fetch.continueRequest', { requestId }); return }
-    await call('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') })
+    else { await call('Fetch.continueRequest', { requestId }).catch(() => {}); return }
+    await call('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'application/json' }], body: Buffer.from(JSON.stringify(body)).toString('base64') }).catch(error => {
+      if (!error.message.includes('Invalid InterceptionId')) errors.push(`Fixture request failed: ${error.message}`)
+    })
   })
   const evaluate = async expression => {
     const result = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true, userGesture: true })
@@ -132,15 +145,49 @@ async function run() {
   try {
     await call('Page.enable')
     await call('Runtime.enable')
+    await call('Emulation.setDeviceMetricsOverride', { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false })
     const patterns = ['/discover-tracks', '/artists', '/artist-profile', '/artist-bio', '/resolve-track', '/lyrics', '/radio', '/recommendations', '/music-search', '/artist-search-live', '/listening-events'].map(path => ({ urlPattern: `${origin}${path}*`, requestStage: 'Request' }))
     await call('Fetch.enable', { patterns })
-    await call('Page.addScriptToEvaluateOnNewDocument', { source: `(() => {
+    await inject({ source: `(() => {
       const payload=btoa(JSON.stringify({sub:'browser@example.test',exp:Math.floor(Date.now()/1000)+86400}));
       localStorage.setItem('soundwave_auth',JSON.stringify({email:'browser@example.test',token:'test.'+payload+'.signature'}));
       window.__mediaHandlers={};
       if(navigator.mediaSession){const original=navigator.mediaSession.setActionHandler.bind(navigator.mediaSession);navigator.mediaSession.setActionHandler=(action,handler)=>{window.__mediaHandlers[action]=handler;return original(action,handler)}}
     })()` })
+    if (youtubeMode) await inject({ source: `(() => {
+      window.__ytPlayers=[];
+      const states={ENDED:0,PLAYING:1,PAUSED:2,BUFFERING:3};
+      class Player {
+        constructor(host,options){
+          this.options=options; this.videoId=options.videoId; this.time=0; this.state=states.PAUSED;
+          this.frame=document.createElement('iframe'); this.frame.title='YouTube fixture'; this.frame.src='about:blank';
+          host.replaceWith(this.frame); window.__ytPlayers.push(this);
+          setTimeout(()=>options.events.onReady({target:this}),0);
+        }
+        getCurrentTime(){return this.time} getDuration(){return 60}
+        playVideo(){this.state=states.PLAYING; this.options.events.onStateChange({data:this.state})}
+        pauseVideo(){this.state=states.PAUSED; this.options.events.onStateChange({data:this.state})}
+        seekTo(time){this.time=time}
+        finish(){this.time=60;this.state=states.ENDED;this.options.events.onStateChange({data:this.state})}
+        fail(){this.options.events.onError({data:150})}
+        destroy(){this.frame.remove();this.destroyed=true}
+      }
+      window.YT={Player,PlayerState:states};
+    })()` })
+    if (recoveryMode) await inject({ source: `(() => {
+      const match=window.matchMedia.bind(window); window.__forceRenderFailure=true;
+      window.matchMedia=query=>{if(window.__forceRenderFailure && query==='(max-width: 760px)')throw new Error('Injected player render interruption');return match(query)};
+    })()` })
+    if (metadataMode) await inject({ source: `window.MediaMetadata=class{constructor(){throw new TypeError('Unsupported metadata fixture')}};` })
     await call('Page.navigate', { url: origin })
+    if (recoveryMode) {
+      await waitFor('Boolean(document.querySelector("[data-player-recovery]"))', 'Unexpected render errors show recovery instead of a blank page')
+      await evaluate('window.__forceRenderFailure=false')
+      await click('[data-player-recovery] button')
+      await waitFor('location.pathname==="/home" && Boolean(document.querySelector(".home-dashboard"))', 'Recovery returns to music without refreshing')
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'ui-recovery'},null,2))
+      return
+    }
     await waitFor('document.querySelectorAll(".track-art").length===3', 'Discover renders fixture tracks')
     await click('.discover-categories button:last-child')
     await waitFor('document.querySelectorAll(".track-art").length===1 && document.body.innerText.includes("Test Song 401")', 'Genre selection displays the genre chart')
@@ -149,6 +196,42 @@ async function run() {
     await click('.discover-categories button:first-child')
     await waitFor('document.querySelectorAll(".track-art").length===3', 'All category restores the full chart')
     await click('.track-art')
+    if (metadataMode) {
+      await waitFor('Boolean(document.querySelector(".artist-profile-page")) && document.getElementById("finix-audio")?.currentTime>0', 'Metadata API errors do not stop audio or blank the page')
+      await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Queue is available despite missing device metadata')
+      await evaluate('document.getElementById("finix-audio").dispatchEvent(new Event("ended"))')
+      await waitFor('document.querySelector(".player-track-copy strong")?.textContent==="Test Song 102" && !document.getElementById("finix-audio").paused', 'Song completion works when device metadata is unsupported')
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'metadata-errors'},null,2))
+      return
+    }
+    if (youtubeMode) {
+      await waitFor('location.pathname==="/player" && window.__ytPlayers?.at(-1)?.state===1', 'YouTube source starts')
+      await waitFor('document.querySelectorAll(".profile-track-row").length===2', 'Artist queue loads before completion')
+      await click('.profile-brand')
+      await waitFor('location.pathname==="/home" && Boolean(document.querySelector(".home-dashboard"))', 'Navigation preserves the YouTube player')
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('document.querySelector(".home-dashboard") && navigator.mediaSession.metadata?.title==="Test Song 102" && window.__ytPlayers.at(-1).videoId==="testVid0102" && window.__ytPlayers.at(-1).state===1', 'YouTube song completion advances without blanking the app')
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('document.querySelector(".home-dashboard") && navigator.mediaSession.metadata?.title==="Test Song 201" && window.__ytPlayers.at(-1).state===1', 'YouTube queue completion enters radio without a refresh')
+      await evaluate('window.__ytPlayers.at(-1).fail()')
+      await waitFor('document.querySelector(".home-dashboard") && !document.querySelector(".youtube-player-panel") && document.getElementById("finix-audio")?.currentTime>0', 'YouTube fallback changes to audio without a DOM crash')
+      await click('.quick-pick')
+      await waitFor('Boolean(document.querySelector(".artist-profile-page")) && navigator.mediaSession.metadata?.title==="Test Song 101" && window.__ytPlayers.at(-1).state===1', 'YouTube playback can resume after audio fallback')
+      for (let cycle=0; cycle<6; cycle+=1) {
+        await evaluate('window.__ytPlayers.at(-1).finish()')
+        await waitFor('Boolean(document.querySelector(".artist-profile-page")) && navigator.mediaSession.metadata?.title==="Test Song 102" && window.__ytPlayers.at(-1).state===1', `Repeated song ending ${cycle+1} preserves the page`)
+        await click('.profile-play-button')
+        await waitFor('navigator.mediaSession.metadata?.title==="Test Song 101" && window.__ytPlayers.at(-1).state===1', `Player replacement ${cycle+1} stays usable`)
+      }
+      await call('Emulation.setDeviceMetricsOverride', { width: 390, height: 844, deviceScaleFactor: 1, mobile: true })
+      await evaluate('window.__ytPlayers.at(-1).finish()')
+      await waitFor('Boolean(document.querySelector(".artist-profile-page")) && navigator.mediaSession.metadata?.title==="Test Song 102" && window.__ytPlayers.at(-1).state===1', 'YouTube completion also preserves the mobile page')
+      assert.equal(await evaluate('document.documentElement.scrollWidth<=window.innerWidth'), true)
+      assert.deepEqual(errors, [])
+      console.log(JSON.stringify({passed:checks.length,checks,mode:'youtube-transitions'},null,2))
+      return
+    }
     await waitFor('location.pathname==="/player" && document.getElementById("finix-audio").currentTime>0 && !document.getElementById("finix-audio").paused', 'Discover selection starts the selected audio')
     await evaluate('void (window.__originalAudio=document.getElementById("finix-audio"))')
     await click('.profile-brand')
@@ -193,6 +276,7 @@ async function run() {
   } finally {
     await evaluate('document.getElementById("finix-audio")?.pause()').catch(() => {})
     await call('Fetch.disable').catch(() => {})
+    for (const identifier of injectedScripts) await call('Page.removeScriptToEvaluateOnNewDocument', { identifier }).catch(() => {})
     socket.close()
   }
 }

@@ -116,7 +116,13 @@ export function useAudioPlayback({ controller, audioRef, youtubeRef, audioUrl, a
       for (const [name, callback] of Object.entries(events)) media.removeEventListener(name, callback)
       window.removeEventListener("online", online)
       window.removeEventListener("pageshow", pageShow)
-      if (hls) hls.destroy()
+      if (hls) {
+        try { hls.destroy() } catch { /* Cleanup must leave React's page intact. */ }
+      }
+      switchingRef.current = true
+      media.pause()
+      media.removeAttribute("src")
+      media.load()
     }
   }, [audioRef, controller, audioUrl, audioSourceType, sourceRevision])
   return { recoverRef }

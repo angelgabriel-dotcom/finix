@@ -11,7 +11,9 @@ function loadYouTubeApi() {
     const timeout = window.setTimeout(() => reject(new Error("YouTube player timed out")), 15000)
     window.onYouTubeIframeAPIReady = () => {
       window.clearTimeout(timeout)
-      if (typeof previousReady === "function") previousReady()
+      if (typeof previousReady === "function") {
+        try { previousReady() } catch { /* Another subscriber must not block this player. */ }
+      }
       if (window.YT?.Player) resolve(window.YT)
       else reject(new Error("YouTube player is unavailable"))
     }
@@ -30,6 +32,7 @@ function loadYouTubeApi() {
     }, { once: true })
   }).catch(error => {
     youtubeApiPromise = undefined
+    if (!window.YT?.Player) document.querySelector("script[data-finix-youtube-api]")?.remove()
     throw error
   })
 
@@ -60,6 +63,8 @@ export default function YouTubeEmbedPlayer({
   }, [onReady, onPlaying, onPause, onEnded, onTimeUpdate, onError])
 
   useEffect(() => {
+    const host = hostRef.current
+    if (!host) return undefined
     let cancelled = false
     let player
     let progressTimer
@@ -70,14 +75,19 @@ export default function YouTubeEmbedPlayer({
     }
     const reportProgress = () => {
       if (!player?.getCurrentTime) return
-      const currentTime = Number(player.getCurrentTime())
-      if (Number.isFinite(currentTime)) callbacksRef.current.onTimeUpdate?.(currentTime, Number(player.getDuration?.()))
+      try {
+        const currentTime = Number(player.getCurrentTime())
+        if (Number.isFinite(currentTime)) callbacksRef.current.onTimeUpdate?.(currentTime, Number(player.getDuration?.()))
+      } catch { /* A player being removed can no longer report its position. */ }
     }
 
     loadYouTubeApi()
       .then(YT => {
-        if (cancelled || !hostRef.current) return
-        player = new YT.Player(hostRef.current, {
+        if (cancelled) return
+        // YouTube replaces its mount element. React must keep ownership of the wrapper.
+        const mount = document.createElement("div")
+        host.replaceChildren(mount)
+        player = new YT.Player(mount, {
           width: "100%",
           height: "100%",
           videoId,
@@ -135,6 +145,7 @@ export default function YouTubeEmbedPlayer({
           // The iframe may already have been removed during navigation.
         }
       }
+      host.replaceChildren()
     }
   }, [videoId])
 

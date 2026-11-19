@@ -56,3 +56,13 @@ export function parseSyncedLyrics(value) {
     return !previous || previous.time !== line.time || previous.text !== line.text
   })
 }
+
+export function apiErrorMessage(data, fallback = "Something went wrong. Please try again.") {
+  const detail = data?.detail
+  if (typeof detail === "string" && detail) return detail.slice(0, 500)
+  if (Array.isArray(detail)) {
+    const messages = detail.slice(0, 3).map(item => typeof item?.msg === "string" ? item.msg : "").filter(Boolean)
+    if (messages.length) return messages.join(" ").slice(0, 500)
+  }
+  return typeof data?.message === "string" && data.message ? data.message.slice(0, 500) : fallback
+}

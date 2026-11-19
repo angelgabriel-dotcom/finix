@@ -57,3 +57,9 @@ img { display: block; max-width: 100%; }
     transition-duration: .01ms !important;
   }
 }
+
+.player-recovery { min-height: 100vh; max-width: 640px; margin: auto; padding: 20vh 24px 48px; color: var(--finix-text); }
+.recovery-brand { color: var(--finix-accent); font-size: 22px; font-weight: 700; }
+.player-recovery h1 { margin-top: 28px; font-size: clamp(26px, 5vw, 38px); }
+.player-recovery p { color: var(--finix-text-secondary); line-height: 1.7; }
+.player-recovery button { margin-top: 20px; min-height: 44px; padding: 0 20px; border: 0; border-radius: 24px; background: var(--finix-accent); color: var(--finix-bg); font: inherit; font-weight: 700; cursor: pointer; }

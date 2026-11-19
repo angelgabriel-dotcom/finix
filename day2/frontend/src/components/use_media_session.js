@@ -1,4 +1,5 @@
 import { useEffect } from "react"
+import { artworkUrl, text } from "../track_data.js"
 
 export function useMediaSession({ controller, currentTrack, playing, audioUrl, position, duration }) {
   useEffect(() => {
@@ -21,19 +22,23 @@ export function useMediaSession({ controller, currentTrack, playing, audioUrl, p
       for (const action of Object.keys(handlers)) {
         try { session.setActionHandler(action, null) } catch { /* Unsupported action. */ }
       }
-      session.metadata = null
-      session.playbackState = "none"
+      try { session.metadata = null; session.playbackState = "none" } catch { /* Partial browser implementation. */ }
     }
   }, [controller])
   useEffect(() => {
     if (!("mediaSession" in navigator) || !("MediaMetadata" in window)) return
-    navigator.mediaSession.metadata = currentTrack ? new window.MediaMetadata({
-      title: currentTrack.title, artist: currentTrack.artist?.name || "", album: currentTrack.album_title || "Finix",
-      artwork: (currentTrack.image || currentTrack.artist?.image) ? [{ src: currentTrack.image || currentTrack.artist.image }] : [],
-    }) : null
+    const metadata = { title: text(currentTrack?.title), artist: text(currentTrack?.artist?.name), album: text(currentTrack?.album_title) || "Finix" }
+    const image = artworkUrl(currentTrack?.image || currentTrack?.artist?.image)
+    try {
+      navigator.mediaSession.metadata = currentTrack ? new window.MediaMetadata({ ...metadata, artwork: image ? [{ src: image }] : [] }) : null
+    } catch {
+      try { navigator.mediaSession.metadata = currentTrack ? new window.MediaMetadata(metadata) : null } catch { /* Metadata support must not interrupt playback. */ }
+    }
   }, [currentTrack])
   useEffect(() => {
-    if ("mediaSession" in navigator) navigator.mediaSession.playbackState = audioUrl ? (playing ? "playing" : "paused") : "none"
+    if ("mediaSession" in navigator) {
+      try { navigator.mediaSession.playbackState = audioUrl ? (playing ? "playing" : "paused") : "none" } catch { /* Playback still works without device state reporting. */ }
+    }
   }, [audioUrl, playing])
   useEffect(() => {
     if (!("mediaSession" in navigator) || !navigator.mediaSession.setPositionState) return

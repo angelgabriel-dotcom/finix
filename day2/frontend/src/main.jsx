@@ -4,14 +4,17 @@ import './index.css'
 import App from './App.jsx'
 import { MusicProvider } from './music_context.jsx'
 import { AuthProvider } from './auth_context.jsx'
+import AppErrorBoundary from './components/app_error_boundary.jsx'
 import './responsive.css'
 
 createRoot(document.getElementById('root')).render(
   <StrictMode>
+    <AppErrorBoundary>
     <AuthProvider>
       <MusicProvider>
         <App />
       </MusicProvider>
     </AuthProvider>
+    </AppErrorBoundary>
   </StrictMode>,
 )

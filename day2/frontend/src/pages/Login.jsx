@@ -2,6 +2,8 @@ import { useEffect, useState } from "react"
 import { useNavigate } from "react-router-dom"
 import { useAuth } from "../auth_context"
 import { API_BASE_URL } from "../api"
+import { apiErrorMessage } from "../utils"
+import { normalizeArtists } from "../track_data"
 import "./Login.css"
 
 const bars = [18, 30, 22, 42, 26, 48, 34, 56, 28, 44, 20, 38, 52, 30, 46, 24, 40, 18]
@@ -18,7 +20,7 @@ export default function Login() {
   useEffect(() => {
     fetch(`${API_BASE_URL}/artists`)
       .then(response => response.ok ? response.json() : [])
-      .then(data => setArtists(Array.isArray(data) ? data.filter(artist => artist.image).slice(0, 8) : []))
+      .then(data => setArtists(normalizeArtists(data).filter(artist => artist.image).slice(0, 8)))
       .catch(() => setArtists([]))
   }, [])
 
@@ -38,11 +40,11 @@ export default function Login() {
         body: JSON.stringify({ email, password })
       })
       const data = await res.json()
-      if (data.status === "ok") {
+      if (data?.status === "ok" && typeof data.token === "string") {
         login(email.trim().toLowerCase(), data.token)
         navigate("/home")
       } else {
-        setMessage(data.detail || data.message || "Login failed")
+        setMessage(apiErrorMessage(data, "Login failed"))
       }
     } catch {
       setMessage("Cannot reach the server")

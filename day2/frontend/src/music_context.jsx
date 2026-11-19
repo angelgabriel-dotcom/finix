@@ -9,10 +9,13 @@ export function MusicProvider({ children }) {
   const [controller] = useState(() => {
     let storage
     try { storage = window.localStorage } catch { /* Storage is optional. */ }
-    return new PlaybackController({ storage })
+    const player = new PlaybackController({ storage })
+    player.setToken(token, email)
+    return player
   })
   const state = useSyncExternalStore(controller.subscribe, controller.getSnapshot)
   useEffect(() => { controller.setToken(token, email) }, [controller, token, email])
+  useEffect(() => () => controller.dispose(), [controller])
   return <MusicContext.Provider value={{ ...state, controller,
     currentArtist: state.currentTrack?.artist, currentSongTitle: state.currentTrack?.title || "",
     playTrack: controller.playTrack, nextTrack: controller.nextTrack, previousTrack: controller.previousTrack,

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react"
 import { useMusic } from "../music_context"
 import { useAuth } from "../auth_context"
 import { extractArtistAndTitle, parseSyncedLyrics } from "../utils"
+import { text } from "../track_data"
 import { API_BASE_URL } from "../api"
 import FullScreenLyrics from "./fullscreenlyrics"
 import YouTubeEmbedPlayer from "./youtube_embed_player"
@@ -43,7 +44,7 @@ export default function BottomPlayer() {
     const { artist, title } = extractArtistAndTitle(currentSongTitle, currentArtist.name)
     fetch(`${API_BASE_URL}/lyrics?${new URLSearchParams({ artist, title })}`, { headers: { Authorization: `Bearer ${token}` }, signal: abort.signal })
       .then(response => response.ok ? response.json() : { lyrics: "Lyrics not available" })
-      .then(data => { if (!abort.signal.aborted) setLyricsResult({ key: lyricsKey, lyrics: data.lyrics || "Lyrics not available", synced: parseSyncedLyrics(data.synced) }) })
+      .then(data => { if (!abort.signal.aborted) setLyricsResult({ key: lyricsKey, lyrics: text(data?.lyrics, 200000) || "Lyrics not available", synced: parseSyncedLyrics(data?.synced) }) })
       .catch(error => { if (error.name !== "AbortError") setLyricsResult({ key: lyricsKey, lyrics: "Lyrics not available", synced: [] }) })
     return () => abort.abort()
   }, [currentArtist?.name, currentSongTitle, token, lyricsKey])

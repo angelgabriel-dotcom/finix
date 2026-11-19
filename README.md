@@ -33,13 +33,13 @@ Open the Vite URL. Development requests use `http://localhost:8000`; `VITE_API_B
 
 ## Playback and device controls
 
-One audio element stays mounted across navigation. A shared controller owns source resolution, queue changes, pause intent, seek position, and retries. An older request cannot replace a newer song selection. The next source is prepared before queue advancement, unavailable sources can be skipped, and the queue continues into radio when Autoplay is enabled.
+One audio element stays mounted across navigation. YouTube mounts inside a stable React-owned wrapper, so its iframe replacement cannot remove the application during song transitions. A shared controller owns source resolution, queue changes, pause intent, seek position, and retries. An older request cannot replace a newer song selection. The next source is prepared before queue advancement, unavailable sources can be skipped, and the queue continues into radio when Autoplay is enabled.
 
 The Media Session API supplies title/artwork, playback state, seek position, and play/pause/previous/next/seek handlers to supported browser lock screens, notifications, and headset controls. Playback does not pause when Finix changes pages or when another browser tab becomes active. Pausing intentionally remains paused when media finishes buffering. Network recovery preserves the playback position and uses bounded retries.
 
 Browser and OS restrictions still apply. Closing or force-stopping the browser, OS suspension, audio focus interruptions, and provider restrictions can stop a web player. YouTube embeds control their own playback and may pause in the background. This implementation does not provide native Android Auto or CarPlay applications; guaranteed background services and native car integrations require a native client and full audio sources that Finix is authorized to deliver. Deezer fallback remains a labeled 30-second preview.
 
-Playback position, queue, and Autoplay preference are saved separately for each account in browser storage. Reloading offers a resume action instead of starting audio unexpectedly. Signed playback URLs are resolved again rather than persisted.
+Playback position, queue, and Autoplay preference are saved separately for each account in browser storage. Reloading offers a resume action instead of starting audio unexpectedly. Signed playback URLs are resolved again rather than persisted. Saved tracks and provider responses are validated before they enter the player. Source and radio lookups have bounded timeouts; browser metadata support and optional listening telemetry cannot interrupt queue advancement. Unexpected render failures offer a return-to-music action without a page refresh.
 
 ## Radio and recommendations
 
@@ -63,7 +63,7 @@ npm run build
 
 Python tests copy source modules to temporary directories and use isolated databases and synthetic audio. JavaScript tests cover request races, queue/radio behavior, pause intent, session restoration, and listening measurement.
 
-Browser checks in CI start an isolated, muted Chrome instance and run `day2/scripts/review_playback.cjs`. The script generates synthetic WAV/HLS fixtures and serves the build with byte-range support; API calls use deterministic fixtures. For local checks, build into `/tmp/finix-playback-review-dist` and start Chrome with remote debugging on port 9252, then run the script. `FINIX_REVIEW_DIST`, `FINIX_REVIEW_URL`, and `FINIX_REVIEW_PORT` configure the build directory, local server, and debugger. It tests navigation continuity, Media Session handlers, HLS playback, queue-to-radio advancement, background tab playback, genre selection, mobile overflow, and lyrics focus behavior. Physical phone, headset, and car testing remains necessary for platform behavior.
+Browser checks in CI start an isolated, muted Chrome instance and run `day2/scripts/review_playback.cjs`. The script generates synthetic WAV/HLS fixtures and serves the build with byte-range support; API calls use deterministic fixtures. For local checks, build into `/tmp/finix-playback-review-dist` and start Chrome with remote debugging on port 9252, then run the script. `FINIX_REVIEW_DIST`, `FINIX_REVIEW_URL`, and `FINIX_REVIEW_PORT` configure the build directory, local server, and debugger. It tests navigation continuity, Media Session handlers, HLS playback, queue-to-radio advancement, background tab playback, genre selection, mobile overflow, and lyrics focus behavior. Additional modes `--youtube`, `--metadata`, and `--recover` cover consecutive YouTube endings and fallback, unsupported browser metadata, and UI recovery. Physical phone, headset, and car testing remains necessary for platform behavior.
 
 ## Deployment
 
